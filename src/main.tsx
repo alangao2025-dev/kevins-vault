@@ -1,8 +1,12 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 
 const LIMIT = 8192;
+const ID_PATTERN = /^[a-z][a-z0-9_-]*(\/[a-z][a-z0-9_-]*){1,3}$/;
+type KeyResponse = { key: JsonWebKey; sessionId: string };
+type Status = "loading" | "active" | "disabled" | "unavailable";
+
 function base64(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -13,44 +17,62 @@ function base64url(bytes: Uint8Array): string {
 }
 
 function App() {
-  const [text, setText] = useState("");
+  const [id, setId] = useState("");
+  const [value, setValue] = useState("");
+  const [status, setStatus] = useState<Status>("loading");
   const [busy, setBusy] = useState(false);
   const [receipt, setReceipt] = useState("");
   const [expires, setExpires] = useState("");
   const [message, setMessage] = useState("");
   const [copied, setCopied] = useState(false);
-  const size = new TextEncoder().encode(text).byteLength;
+  const validId = id.length <= 100 && ID_PATTERN.test(id);
+  const size = new TextEncoder().encode(JSON.stringify({ id, value })).byteLength;
+
+  async function getKey(): Promise<KeyResponse | null> {
+    try {
+      const response = await fetch("/api/key", { cache: "no-store" });
+      if (response.status === 403) { setStatus("disabled"); return null; }
+      if (!response.ok) { setStatus("unavailable"); return null; }
+      const data = await response.json() as KeyResponse;
+      if (!data.key || typeof data.sessionId !== "string" || !data.sessionId) throw new Error();
+      setStatus("active");
+      return data;
+    } catch { setStatus("unavailable"); return null; }
+  }
+
+  useEffect(() => { void getKey(); }, []);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
-    if (busy || !text || size > LIMIT) return;
+    if (busy || status !== "active" || !validId || !value || size > LIMIT) return;
     setBusy(true);
     setMessage("");
     try {
-      const response = await fetch("/key.json", { cache: "no-store" });
-      if (!response.ok) throw new Error("Public key unavailable");
-      const jwk = await response.json() as JsonWebKey;
-      const publicKey = await crypto.subtle.importKey("jwk", jwk, { name: "RSA-OAEP", hash: "SHA-256" }, false, ["encrypt"]);
+      // Recheck activation immediately before encrypting; the server checks it atomically again.
+      const keyInfo = await getKey();
+      if (!keyInfo) return;
+      const publicKey = await crypto.subtle.importKey("jwk", keyInfo.key, { name: "RSA-OAEP", hash: "SHA-256" }, false, ["encrypt"]);
       const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const token = base64url(crypto.getRandomValues(new Uint8Array(32)));
-      const plaintext = new TextEncoder().encode(text);
-      if (plaintext.byteLength > LIMIT) throw new Error("Text exceeds 8 KiB");
+      const plaintext = new TextEncoder().encode(JSON.stringify({ id, value }));
+      if (plaintext.byteLength > LIMIT) { setMessage("Credential exceeds 8 KiB."); return; }
       const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext);
       const rawKey = await crypto.subtle.exportKey("raw", key);
       const wrappedKey = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, publicKey, rawKey);
-      // Clear the textarea before the network request; only the envelope goes over the wire.
-      setText("");
+      // Never send the ID or value unencrypted. Clear the value before the network request.
+      setValue("");
       const stored = await fetch("/api/submit", {
         method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
-        body: JSON.stringify({ receipt: token, ciphertext: base64(new Uint8Array(ciphertext)), wrappedKey: base64(new Uint8Array(wrappedKey)), iv: base64(iv) }),
+        body: JSON.stringify({ receipt: token, sessionId: keyInfo.sessionId, ciphertext: base64(new Uint8Array(ciphertext)), wrappedKey: base64(new Uint8Array(wrappedKey)), iv: base64(iv) }),
       });
-      if (!stored.ok) throw new Error("Could not store the encrypted envelope. Please try again with new text.");
+      if (stored.status === 403) { setStatus("disabled"); return; }
+      if (!stored.ok) { setMessage("Could not store the encrypted credential. Please try again."); return; }
       const result = await stored.json() as { receipt: string; expiresAt: string };
       setReceipt(result.receipt);
       setExpires(result.expiresAt);
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Encryption failed. Please try again.");
+    } catch {
+      setMessage("Encryption or storage failed. Please try again.");
     } finally { setBusy(false); }
   }
 
@@ -63,22 +85,28 @@ function App() {
     <div className="brand"><span className="brand-icon">✳</span> KEVIN'S VAULT <span className="brand-tag">TEMPORARY DROP</span></div>
     <section className="card">
       <div className="eyebrow"><span className="dot" /> PRIVATE · ONE-TIME · 15 MINUTES</div>
-      <h1>Share a secret.<br /><em>Keep it yours.</em></h1>
-      <p className="intro">Your message is encrypted in this browser before it leaves your device. The server only holds an encrypted envelope, available once for 15 minutes.</p>
+      <h1>Share a credential.<br /><em>Keep it yours.</em></h1>
+      <p className="intro">Your credential ID and value are encrypted together in this browser. Only the encrypted envelope reaches the server; it can be claimed once within 15 minutes.</p>
       {receipt ? <div className="success" role="status">
         <div className="success-mark">✓</div>
         <h2>Sealed and ready.</h2>
-        <p>Copy this receipt and tell the assistant. It is the only way to claim the encrypted envelope. It cannot be retrieved a second time.</p>
+        <p>Copy this receipt and tell the assistant. It is the only way to claim the encrypted envelope. Never paste the credential value into the conversation.</p>
         <label htmlFor="receipt">YOUR ONE-TIME RECEIPT</label>
         <div className="receipt-row"><input id="receipt" readOnly value={receipt} onFocus={(e) => e.target.select()} /><button type="button" onClick={copy}>{copied ? "Copied" : "Copy"}</button></div>
-        <p className="expiry">Expires {new Date(expires).toLocaleString()} · Do not post the original message.</p>
-        <button className="again" type="button" onClick={() => { setReceipt(""); setCopied(false); setMessage(""); }}>Send another message ↗</button>
-      </div> : <form onSubmit={submit}>
-        <label htmlFor="secret">YOUR MESSAGE</label>
-        <textarea id="secret" value={text} onChange={(e) => setText(e.target.value)} placeholder="Type or paste your private message here…" rows={8} spellCheck={false} autoComplete="off" required aria-describedby="counter" />
-        <div className="form-footer"><span id="counter" className={size > LIMIT ? "over" : ""}>{size.toLocaleString()} / {LIMIT.toLocaleString()} bytes</span><span>Encrypted locally with AES-256-GCM</span></div>
-        <button className="primary" disabled={busy || size === 0 || size > LIMIT} type="submit">{busy ? "Sealing your message…" : "Encrypt & create receipt"}<span aria-hidden="true">↗</span></button>
-      </form>}
+        <p className="expiry">Expires {new Date(expires).toLocaleString()} · Share only the receipt.</p>
+        <button className="again" type="button" onClick={() => { setReceipt(""); setCopied(false); setMessage(""); void getKey(); }}>Add another credential ↗</button>
+      </div> : <>
+        {status !== "active" && <p className="notice" role="status">{status === "loading" ? "Checking vault availability…" : status === "disabled" ? "The vault is currently closed. Please wait for an active session and try again." : "Vault availability could not be checked. Please try again later."}</p>}
+        <form onSubmit={submit}>
+          <label htmlFor="credential-id">CREDENTIAL ID</label>
+          <input id="credential-id" className="credential-id" value={id} onChange={(e) => setId(e.target.value)} placeholder="github/pat" maxLength={100} spellCheck={false} autoComplete="off" required aria-describedby="id-hint" />
+          <p id="id-hint" className="hint">Use a name such as github/pat — not a file path. Never paste the secret into the conversation.</p>
+          <label htmlFor="secret">CREDENTIAL VALUE</label>
+          <textarea id="secret" value={value} onChange={(e) => setValue(e.target.value)} placeholder="Paste the credential value here…" rows={8} spellCheck={false} autoComplete="off" required aria-describedby="counter" />
+          <div className="form-footer"><span id="counter" className={size > LIMIT ? "over" : ""}>{size.toLocaleString()} / {LIMIT.toLocaleString()} encrypted-input bytes</span><span>Encrypted locally with AES-256-GCM</span></div>
+          <button className="primary" disabled={busy || status !== "active" || !validId || !value || size > LIMIT} type="submit">{busy ? "Sealing credential…" : "Encrypt & create receipt"}<span aria-hidden="true">↗</span></button>
+        </form>
+      </>}
       {message && <p className="error" role="alert">{message}</p>}
     </section>
     <div className="footnote"><span>01 / ENCRYPT IN BROWSER</span><span>02 / COPY RECEIPT</span><span>03 / TELL THE ASSISTANT</span></div>
