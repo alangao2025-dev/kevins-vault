@@ -8,3 +8,5 @@ dist
 .dev.vars*
 cloudflare-env.d.ts
 *.tsbuildinfo
+__pycache__/
+*.py[cod]
