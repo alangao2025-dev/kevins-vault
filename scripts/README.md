@@ -2,14 +2,14 @@
 
 Requires Python 3 with `cryptography` installed, the deployed Worker, and the remote `0001_init.sql` and `0002_vault_state.sql` migrations. This directory is operator code only; do not publish it as a static asset or deploy the web app as part of running it.
 
-Store Cloudflare D1 API credentials in an owner-only shell config (for example `/root/.config/kevins-vault/env`, mode `0600`):
+By default, `run.sh` uses the existing site-builder credentials at `/root/.config/site-builder/config` (owner-only). To use separate credentials, provide an owner-only shell config via `KEVINS_VAULT_CONFIG` (mode `0600`):
 
 ```sh
 CLOUDFLARE_API_TOKEN='...'
 CLOUDFLARE_ACCOUNT_ID='...'
 ```
 
-`run.sh` sources this file if present (override with `KEVINS_VAULT_CONFIG`), then exports the variables. Alternatively set both environment variables yourself. The token needs D1 read/write access to the account. The CLI lists D1 databases to find `kevins-vault` and never needs a hard-coded UUID.
+`run.sh` sources the selected config if present, then exports the variables. Alternatively set both environment variables yourself. The token needs D1 read/write access to the account. The CLI lists D1 databases to find `kevins-vault` and never needs a hard-coded UUID.
 
 ```sh
 ./scripts/run.sh status

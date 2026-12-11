@@ -50,7 +50,7 @@ def decode64(value, size):
 
 
 def http_json(url, token=None, payload=None):
-    headers = {'Accept': 'application/json'}
+    headers = {'Accept': 'application/json', 'User-Agent': 'kevins-vault-cli/1.0'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
     data = None
