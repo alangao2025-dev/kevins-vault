@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import "./style.css";
 
 const LIMIT = 8192;
-const ID_PATTERN = /^[a-z][a-z0-9_-]*(\/[a-z][a-z0-9_-]*){1,3}$/;
+const ID_PATTERN = /^[a-z][a-z0-9_-]*(\/[a-z][a-z0-9_-]*){0,3}$/;
 type KeyResponse = { key: JsonWebKey; sessionId: string };
 type Status = "loading" | "active" | "disabled" | "unavailable";
 
@@ -25,8 +25,9 @@ function App() {
   const [expires, setExpires] = useState("");
   const [message, setMessage] = useState("");
   const [copied, setCopied] = useState(false);
-  const validId = id.length <= 100 && ID_PATTERN.test(id);
-  const size = new TextEncoder().encode(JSON.stringify({ id, value })).byteLength;
+  const normalizedId = id.toLowerCase();
+  const validId = id.length <= 100 && ID_PATTERN.test(normalizedId);
+  const size = new TextEncoder().encode(JSON.stringify({ id: normalizedId, value })).byteLength;
 
   async function getKey(): Promise<KeyResponse | null> {
     try {
@@ -55,7 +56,7 @@ function App() {
       const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const token = base64url(crypto.getRandomValues(new Uint8Array(32)));
-      const plaintext = new TextEncoder().encode(JSON.stringify({ id, value }));
+      const plaintext = new TextEncoder().encode(JSON.stringify({ id: normalizedId, value }));
       if (plaintext.byteLength > LIMIT) { setMessage("Credential exceeds 8 KiB."); return; }
       const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext);
       const rawKey = await crypto.subtle.exportKey("raw", key);
@@ -100,7 +101,9 @@ function App() {
         <form onSubmit={submit}>
           <label htmlFor="credential-id">CREDENTIAL ID</label>
           <input id="credential-id" className="credential-id" value={id} onChange={(e) => setId(e.target.value)} placeholder="github/pat" maxLength={100} spellCheck={false} autoComplete="off" required aria-describedby="id-hint" />
-          <p id="id-hint" className="hint">Use a name such as github/pat — not a file path. Never paste the secret into the conversation.</p>
+          <p id="id-hint" className="hint">Use a name such as This_is_test or github/pat. Letters, numbers, _ and - are allowed; uppercase is saved as lowercase. Do not enter a file path.</p>
+          {id && !validId && <p className="error" role="alert">Invalid ID: start each segment with a letter, use only letters, numbers, _ or -, and use at most 3 slashes.</p>}
+          {id && validId && id !== normalizedId && <p className="hint">Will be saved as: {normalizedId}</p>}
           <label htmlFor="secret">CREDENTIAL VALUE</label>
           <textarea id="secret" value={value} onChange={(e) => setValue(e.target.value)} placeholder="Paste the credential value here…" rows={8} spellCheck={false} autoComplete="off" required aria-describedby="counter" />
           <div className="form-footer"><span id="counter" className={size > LIMIT ? "over" : ""}>{size.toLocaleString()} / {LIMIT.toLocaleString()} encrypted-input bytes</span><span>Encrypted locally with AES-256-GCM</span></div>

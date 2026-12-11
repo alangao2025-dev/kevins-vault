@@ -22,7 +22,7 @@ KEY = ROOT / 'private.pem'
 SECRETS = ROOT / 'secrets'
 API = 'https://api.cloudflare.com/client/v4'
 CLAIM = 'https://kevins-vault.accrepo.com/api/claim/'
-ID = re.compile(r'[a-z][a-z0-9_-]*(?:/[a-z][a-z0-9_-]*){1,3}', re.ASCII)
+ID = re.compile(r'[a-z][a-z0-9_-]*(?:/[a-z][a-z0-9_-]*){0,3}', re.ASCII)
 RECEIPT = re.compile(r'[A-Za-z0-9_-]{43}', re.ASCII)
 
 
