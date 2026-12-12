@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+import vault
 from pathlib import Path
 
 MIGRATION = Path(__file__).resolve().parents[1] / 'migrations/0003_authorizations.sql'
@@ -45,6 +46,25 @@ class Stage1(unittest.TestCase):
             self.db.execute(sql)
             self.assertEqual(self.submit(self.db), 0)
             self.db.execute("UPDATE authorizations SET revoked=0, expires_at=unixepoch()+300, attempts=0")
+
+    def test_local_no_clobber_and_modify_approval(self):
+        original = vault.SECRETS
+        vault.SECRETS = Path(self.tmp.name) / 'items'
+        try:
+            path = vault.check_target('daily-note', 'add')
+            vault.atomic_file(path, b'Today I took a walk.', 'add')
+            with self.assertRaises(vault.VaultError):
+                vault.check_target('daily-note', 'add')
+            with self.assertRaises(FileExistsError):
+                vault.atomic_file(path, b'Today I watered the plants.', 'add')
+            self.assertEqual(path.read_bytes(), b'Today I took a walk.')
+            with self.assertRaises(vault.VaultError):
+                vault.check_target('daily-note', 'modify')
+            self.assertEqual(vault.check_target('daily-note', 'modify', True), path)
+            with self.assertRaises(vault.VaultError):
+                vault.check_target('../daily-note', 'add')
+        finally:
+            vault.SECRETS = original
 
     def test_concurrent_only_one(self):
         self.db.commit()
