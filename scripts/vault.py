@@ -4,6 +4,7 @@
 import argparse
 import base64
 import json
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -138,7 +139,7 @@ def secure_dir(path):
         path.chmod(0o700)
 
 
-def atomic_file(path, data):
+def atomic_file(path, data, action):
     secure_dir(path.parent)
     name = None
     try:
@@ -148,7 +149,15 @@ def atomic_file(path, data):
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(name, path)
+        if action == 'add':
+            # Hard-link fails atomically if the destination exists, including a dangling symlink.
+            os.link(name, path, follow_symlinks=False)
+            os.unlink(name)
+        else:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise VaultError('Unsafe existing file')
+            os.replace(name, path)
     finally:
         if name and os.path.exists(name):
             os.unlink(name)
@@ -186,7 +195,56 @@ def open_vault(db):
     print('Vault open for 30 minutes.')
 
 
-def claim(receipt):
+def validate_name(name):
+    if len(name) > 100 or not ID.fullmatch(name) or name != name.lower():
+        raise VaultError('Invalid normalized name')
+    return SECRETS / (name + '.secret')
+
+
+def check_target(name, action, approved=False):
+    path = validate_name(name)
+    secure_dir(path.parent)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if action == 'add' and info is not None:
+        raise VaultError('Destination already exists')
+    if action == 'modify' and (not approved or info is None or not stat.S_ISREG(info.st_mode)
+                               or info.st_uid != os.getuid() or info.st_nlink != 1):
+        raise VaultError('Modification requires confirmed regular existing file')
+    return path
+
+
+def issue(db, name, action, reissue=False, approved=False):
+    check_target(name, action, approved)
+    if action not in ('add', 'modify'):
+        raise VaultError('Invalid action')
+    now = int(time.time())
+    rows = db.query('SELECT session_id, active_until FROM vault_state WHERE id = 1')['results']
+    if len(rows) != 1 or not rows[0].get('session_id') or rows[0]['active_until'] <= now:
+        raise VaultError('Vault inactive')
+    session = rows[0]['session_id']
+    if reissue:
+        db.query('UPDATE authorizations SET revoked = 1 WHERE session_id = ? AND name = ? AND action = ? AND consumed = 0', (session, name, action))
+    code = url64(os.urandom(32))
+    digest = hashlib.sha256(code.encode('ascii')).hexdigest()
+    result = db.query('''INSERT INTO authorizations (id, session_id, name, action, digest, expires_at)
+        SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS
+        (SELECT 1 FROM vault_state WHERE id = 1 AND session_id = ? AND active_until > unixepoch())
+        AND NOT EXISTS (SELECT 1 FROM authorizations WHERE session_id = ? AND name = ? AND action = ?
+          AND revoked = 0 AND consumed = 0 AND expires_at > unixepoch())''',
+        (url64(os.urandom(32)), session, name, action, digest, min(now + 300, rows[0]['active_until']),
+         session, session, name, action))
+    if changes(result) != 1:
+        raise VaultError('Authorization already pending or vault closed')
+    print('Authorization for ' + name + ' (' + action + '); expires within 5 minutes: ' + code)
+    print('Deliver the code only in the trusted user conversation; do not log it.')
+
+
+def claim(receipt, name, action, approved=False):
+    # Check local intent and existence before consuming the remote receipt.
+    path = check_target(name, action, approved)
     if not RECEIPT.fullmatch(receipt):
         raise VaultError('Invalid receipt')
     try:
@@ -197,8 +255,8 @@ def claim(receipt):
         raise VaultError('Invalid receipt')
     # This endpoint consumes the receipt once, even if subsequent local processing fails.
     envelope = http_json(CLAIM + receipt)
-    if not isinstance(envelope, dict):
-        raise VaultError('Invalid encrypted envelope')
+    if not isinstance(envelope, dict) or envelope.get('name') != name or envelope.get('action') != action:
+        raise VaultError('Authorization binding mismatch')
     wrapped = decode64(envelope.get('wrappedKey'), 384)
     iv = decode64(envelope.get('iv'), 12)
     ciphertext = decode64(envelope.get('ciphertext'), (16, 8208))
@@ -208,13 +266,13 @@ def claim(receipt):
         raise VaultError('Invalid encrypted envelope')
     plaintext = AESGCM(aes_key).decrypt(iv, ciphertext, None)
     data = json.loads(plaintext.decode('utf-8'))
-    if not isinstance(data, dict) or set(data) != {'id', 'value'} or not isinstance(data['id'], str) or not isinstance(data['value'], str):
+    if not isinstance(data, dict) or set(data) != {'id', 'value', 'action', 'sessionId'} or not all(isinstance(v, str) for v in data.values()):
         raise VaultError('Invalid decrypted credential')
-    identifier = data['id']
-    if len(identifier) > 100 or not ID.fullmatch(identifier):
-        raise VaultError('Invalid credential ID')
-    atomic_file(SECRETS / (identifier + '.secret'), data['value'].encode('utf-8'))
-    print('Credential saved to ' + str(SECRETS / (identifier + '.secret')))
+    if data['id'] != name or data['action'] != action or data['sessionId'] != envelope.get('sessionId'):
+        raise VaultError('Encrypted binding mismatch')
+    check_target(name, action, approved)
+    atomic_file(path, data['value'].encode('utf-8'), action)
+    print('Saved ' + name + ' (' + action + ').')
 
 
 def close_vault(db):
@@ -231,14 +289,25 @@ def main():
     subs = parser.add_subparsers(dest='command', required=True)
     for command in ('open', 'close', 'status'):
         subs.add_parser(command)
-    subs.add_parser('claim').add_argument('receipt')
+    for command in ('issue', 'reissue'):
+        p = subs.add_parser(command)
+        p.add_argument('name')
+        p.add_argument('action', choices=('add', 'modify'))
+        p.add_argument('--approve-existing', action='store_true', help='Explicit user approval to modify this existing item')
+    p = subs.add_parser('claim')
+    p.add_argument('receipt')
+    p.add_argument('name')
+    p.add_argument('action', choices=('add', 'modify'))
+    p.add_argument('--approve-existing', action='store_true')
     args = parser.parse_args()
     try:
         if args.command == 'claim':
-            claim(args.receipt)
+            claim(args.receipt, args.name, args.action, args.approve_existing)
         else:
             db = D1()
-            if args.command == 'open':
+            if args.command in ('issue', 'reissue'):
+                issue(db, args.name, args.action, args.command == 'reissue', args.approve_existing)
+            elif args.command == 'open':
                 open_vault(db)
             elif args.command == 'close':
                 close_vault(db)

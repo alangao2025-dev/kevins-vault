@@ -18,6 +18,8 @@ function base64url(bytes: Uint8Array): string {
 
 function App() {
   const [id, setId] = useState("");
+  const [code, setCode] = useState("");
+  const [action, setAction] = useState<"add" | "modify">("add");
   const [value, setValue] = useState("");
   const [status, setStatus] = useState<Status>("loading");
   const [busy, setBusy] = useState(false);
@@ -27,7 +29,8 @@ function App() {
   const [copied, setCopied] = useState(false);
   const normalizedId = id.toLowerCase();
   const validId = id.length <= 100 && ID_PATTERN.test(normalizedId);
-  const size = new TextEncoder().encode(JSON.stringify({ id: normalizedId, value })).byteLength;
+  const size = new TextEncoder().encode(JSON.stringify({ id: normalizedId, value, action, sessionId: "" })).byteLength;
+  const validCode = /^[A-Za-z0-9_-]{43}$/.test(code);
 
   async function getKey(): Promise<KeyResponse | null> {
     try {
@@ -45,7 +48,7 @@ function App() {
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
-    if (busy || status !== "active" || !validId || !value || size > LIMIT) return;
+    if (busy || status !== "active" || !validId || !validCode || !value || size > LIMIT) return;
     setBusy(true);
     setMessage("");
     try {
@@ -56,16 +59,17 @@ function App() {
       const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const token = base64url(crypto.getRandomValues(new Uint8Array(32)));
-      const plaintext = new TextEncoder().encode(JSON.stringify({ id: normalizedId, value }));
+      const plaintext = new TextEncoder().encode(JSON.stringify({ id: normalizedId, value, action, sessionId: keyInfo.sessionId }));
       if (plaintext.byteLength > LIMIT) { setMessage("Credential exceeds 8 KiB."); return; }
       const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext);
       const rawKey = await crypto.subtle.exportKey("raw", key);
       const wrappedKey = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, publicKey, rawKey);
       // Never send the ID or value unencrypted. Clear the value before the network request.
       setValue("");
+      setCode("");
       const stored = await fetch("/api/submit", {
         method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
-        body: JSON.stringify({ receipt: token, sessionId: keyInfo.sessionId, ciphertext: base64(new Uint8Array(ciphertext)), wrappedKey: base64(new Uint8Array(wrappedKey)), iv: base64(iv) }),
+        body: JSON.stringify({ receipt: token, sessionId: keyInfo.sessionId, name: normalizedId, action, code, ciphertext: base64(new Uint8Array(ciphertext)), wrappedKey: base64(new Uint8Array(wrappedKey)), iv: base64(iv) }),
       });
       if (stored.status === 403) { setStatus("disabled"); return; }
       if (!stored.ok) { setMessage("Could not store the encrypted credential. Please try again."); return; }
@@ -87,11 +91,11 @@ function App() {
     <section className="card">
       <div className="eyebrow"><span className="dot" /> PRIVATE · ONE-TIME · 15 MINUTES</div>
       <h1>Share a credential.<br /><em>Keep it yours.</em></h1>
-      <p className="intro">Your credential ID and value are encrypted together in this browser. Only the encrypted envelope reaches the server; it can be claimed once within 15 minutes.</p>
+      <p className="intro">Name and value are encrypted in your browser. Only encrypted value and authorization binding reach the server. One successful submission per code.</p>
       {receipt ? <div className="success" role="status">
         <div className="success-mark">✓</div>
         <h2>Sealed and ready.</h2>
-        <p>Copy this receipt and tell the assistant. It is the only way to claim the encrypted envelope. Never paste the credential value into the conversation.</p>
+        <p>Copy this receipt and tell the assistant. The local operator verifies the name and action before saving. Never paste the value into the conversation.</p>
         <label htmlFor="receipt">YOUR ONE-TIME RECEIPT</label>
         <div className="receipt-row"><input id="receipt" readOnly value={receipt} onFocus={(e) => e.target.select()} /><button type="button" onClick={copy}>{copied ? "Copied" : "Copy"}</button></div>
         <p className="expiry">Expires {new Date(expires).toLocaleString()} · Share only the receipt.</p>
@@ -99,15 +103,20 @@ function App() {
       </div> : <>
         {status !== "active" && <p className="notice" role="status">{status === "loading" ? "Checking vault availability…" : status === "disabled" ? "The vault is currently closed. Please wait for an active session and try again." : "Vault availability could not be checked. Please try again later."}</p>}
         <form onSubmit={submit}>
+          <label htmlFor="authorization">ONE-TIME AUTHORIZATION CODE</label>
+          <input id="authorization" value={code} onChange={e => setCode(e.target.value.trim())} maxLength={43} autoComplete="off" spellCheck={false} required aria-describedby="authorization-hint" />
+          <p id="authorization-hint" className="hint">Request one code for exactly one normalized name and action. Expires in 5 minutes.</p>
+          <label htmlFor="action">ACTION</label>
+          <select id="action" value={action} onChange={e => setAction(e.target.value as "add" | "modify")}><option value="add">Add new (never overwrite)</option><option value="modify">Modify existing (requires explicit approval)</option></select>
           <label htmlFor="credential-id">CREDENTIAL ID</label>
-          <input id="credential-id" className="credential-id" value={id} onChange={(e) => setId(e.target.value)} placeholder="github/pat" maxLength={100} spellCheck={false} autoComplete="off" required aria-describedby="id-hint" />
-          <p id="id-hint" className="hint">Use a name such as This_is_test or github/pat. Letters, numbers, _ and - are allowed; uppercase is saved as lowercase. Do not enter a file path.</p>
+          <input id="credential-id" className="credential-id" value={id} onChange={(e) => setId(e.target.value)} placeholder="daily-note" maxLength={100} spellCheck={false} autoComplete="off" required aria-describedby="id-hint" />
+          <p id="id-hint" className="hint">Use a name such as daily-note or home/notes. Letters, numbers, _ and - are allowed; uppercase is saved as lowercase. Do not enter a file path.</p>
           {id && !validId && <p className="error" role="alert">Invalid ID: start each segment with a letter, use only letters, numbers, _ or -, and use at most 3 slashes.</p>}
-          {id && validId && id !== normalizedId && <p className="hint">Will be saved as: {normalizedId}</p>}
+          {id && validId && <p className="hint">Exact normalized name to authorize: <strong>{normalizedId}</strong>. Action: <strong>{action}</strong>.</p>}
           <label htmlFor="secret">CREDENTIAL VALUE</label>
           <textarea id="secret" value={value} onChange={(e) => setValue(e.target.value)} placeholder="Paste the credential value here…" rows={8} spellCheck={false} autoComplete="off" required aria-describedby="counter" />
           <div className="form-footer"><span id="counter" className={size > LIMIT ? "over" : ""}>{size.toLocaleString()} / {LIMIT.toLocaleString()} encrypted-input bytes</span><span>Encrypted locally with AES-256-GCM</span></div>
-          <button className="primary" disabled={busy || status !== "active" || !validId || !value || size > LIMIT} type="submit">{busy ? "Sealing credential…" : "Encrypt & create receipt"}<span aria-hidden="true">↗</span></button>
+          <button className="primary" disabled={busy || status !== "active" || !validId || !validCode || !value || size > LIMIT} type="submit">{busy ? "Sealing credential…" : "Encrypt & create receipt"}<span aria-hidden="true">↗</span></button>
         </form>
       </>}
       {message && <p className="error" role="alert">{message}</p>}
