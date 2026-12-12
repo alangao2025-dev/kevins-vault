@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Local vault CLI; never sends private keys or decrypted values to Cloudflare.
 
-V2 stage 1 commands: run, list, delete, allow, allowlist, audit, gc (see
-docs/保险箱工具方案-V2.md). Legacy commands open/close/status/issue/reissue/claim
-are kept unchanged until stage 3."""
+V2 stage 1 commands: run, list, delete, allow, allowlist, audit, gc; stage 2:
+request, status REQUEST_ID, wait, cancel, resume (+ hidden _poll claimer) — see
+docs/保险箱工具方案-V2.md. Legacy commands open/close/status (no argument)/issue/
+reissue/claim are kept unchanged until stage 3."""
 
 import argparse
 import base64
@@ -19,6 +20,7 @@ import re
 import secrets as pysecrets
 import selectors
 import shutil
+import sqlite3
 import signal
 import stat
 import subprocess
@@ -324,15 +326,18 @@ GC_AGE = 3600
 # Operator variables loaded by run.sh must never reach the child of `vault run`.
 STRIP_ENV_PREFIXES = ('CLOUDFLARE_',)
 STRIP_ENV = frozenset({'KEVINS_VAULT_CONFIG'})
-V2_COMMANDS = ('run', 'list', 'delete', 'allow', 'allowlist', 'audit', 'gc')
+V2_COMMANDS = ('run', 'list', 'delete', 'allow', 'allowlist', 'audit', 'gc',
+               'request', 'status', 'wait', 'cancel', 'resume')
 LEGACY_COMMANDS = ('open', 'close', 'status', 'issue', 'reissue', 'claim')
 
 EXIT_CODES = {
     'BAD_ARGS': 2, 'BAD_NAME': 2, 'BAD_FIELD': 2, 'BAD_VALUE': 2, 'REASON_REQUIRED': 2,
     'NOT_FOUND': 3, 'FIELD_REQUIRED': 3, 'FIELD_NOT_FOUND': 3,
-    'ALREADY_EXISTS': 4,
+    'ALREADY_EXISTS': 4, 'REQUEST_IN_PROGRESS': 4, 'CONFLICT': 4,
+    'EXPIRED': 5, 'CANCELLED': 5, 'LOCKED': 5, 'ALREADY_FINISHED': 5, 'WAIT_TIMEOUT': 5,
     'CMD_NOT_ALLOWED': 6,
-    'CORRUPT': 8, 'WRITE': 8, 'INTERNAL': 8,
+    'NETWORK': 7,
+    'CORRUPT': 8, 'WRITE': 8, 'INTERNAL': 8, 'DECRYPT': 8, 'BINDING': 8, 'FIELDS_MISMATCH': 8, 'UNKNOWN': 8,
     'COMMAND_NOT_EXECUTABLE': 126, 'COMMAND_NOT_FOUND': 127,
 }
 
@@ -1380,12 +1385,631 @@ def cmd_audit(argv):
 
 def cmd_gc(argv):
     JsonArgumentParser(prog='vault gc').parse_args(argv)
-    emit({'ok': True, 'removed': gc()})
+    emit({'ok': True, 'removed': gc() + gc_requests()})
     return 0
 
 
+# ---------------------------------------------------------------------------
+# V2 stage 2 (docs/保险箱工具方案-V2.md §4, §8): on-demand entry.
+# `request` creates a per-request RSA key and a D1 row; the user submits through
+# the one-time page; a detached claimer (`_poll`) reads the ciphertext directly
+# from D1 (no claim endpoint exists), decrypts, validates binding and field set,
+# writes through write_item() and only then clears the cloud ciphertext.
+# Neither the entry token nor any value is ever stored locally or audited.
+# ---------------------------------------------------------------------------
+
+REQUEST_ID = re.compile(r'r_[A-Za-z0-9_-]{16}', re.ASCII)
+DEFAULT_BASE_URL = 'https://kevins-vault.accrepo.com'
+CLAIM_WINDOW = 900            # cloud ciphertext lives at most 15 minutes after submit
+TERMINAL = ('saved', 'expired', 'cancelled', 'locked', 'failed')
+PLAINTEXT_MAX = 45000
+REQUEST_KEYS = {'request_id', 'name', 'action', 'confirm_replace'}
+
+
+class SqliteD1:
+    """Stand-in for the D1 HTTP API on a local SQLite file (VAULT_D1_SQLITE).
+
+    Used by tests and by the `wrangler dev --local` end-to-end run (pointing at
+    miniflare's D1 file). Same result shape as D1.query()."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def query(self, sql, params=()):
+        try:
+            conn = sqlite3.connect(self.path, timeout=15)
+        except sqlite3.Error:
+            raise VaultError('D1 query failed') from None
+        try:
+            cur = conn.execute(sql, tuple(params))
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = [dict(zip(cols, row)) for row in cur.fetchall()] if cols else []
+            changed = conn.total_changes
+            conn.commit()
+        except sqlite3.Error:
+            raise VaultError('D1 query failed') from None
+        finally:
+            conn.close()
+        return {'success': True, 'results': rows, 'meta': {'changes': changed}}
+
+
+def make_d1():
+    path = os.environ.get('VAULT_D1_SQLITE')
+    try:
+        return SqliteD1(path) if path else D1()
+    except VaultError:
+        raise CliError('NETWORK', '无法连接 Cloudflare D1（检查运维配置与网络）') from None
+
+
+def d1_query(db, sql, params=()):
+    try:
+        return db.query(sql, params)
+    except VaultError:
+        raise CliError('NETWORK', '访问 Cloudflare D1 失败（网络或云端错误），结果不明时请先用 vault status 查看') from None
+
+
+def base_url():
+    url = (os.environ.get('VAULT_BASE_URL') or DEFAULT_BASE_URL).rstrip('/')
+    if not re.fullmatch(r'https://[A-Za-z0-9.-]+|http://(localhost|127\.0\.0\.1)(:\d+)?', url):
+        raise CliError('BAD_ARGS', 'VAULT_BASE_URL 必须是 https 地址（本地测试可用 http://localhost）')
+    return url
+
+
+def request_dir(rid):
+    if not isinstance(rid, str) or not REQUEST_ID.fullmatch(rid):
+        raise CliError('BAD_ARGS', '请求 ID 格式不正确，应形如 r_ 加 16 个字符')
+    return ROOT / 'requests' / rid
+
+
+def load_state(rid):
+    path = request_dir(rid) / 'state.json'
+    try:
+        data = json.loads(_read_private(path, 65536).decode('utf-8'))
+    except FileNotFoundError:
+        raise CliError('NOT_FOUND', f'本机没有请求 {rid}') from None
+    except (OSError, ValueError, VaultError):
+        raise CliError('CORRUPT', f'请求 {rid} 的本地状态已损坏') from None
+    if not isinstance(data, dict) or data.get('request_id') != rid:
+        raise CliError('CORRUPT', f'请求 {rid} 的本地状态已损坏')
+    return data
+
+
+def save_state(st):
+    _write_json_atomic(request_dir(st['request_id']) / 'state.json', st)
+
+
+def drop_key(rid):
+    key = request_dir(rid) / 'key.pem'
+    try:
+        key.unlink()
+        _fsync_dir(key.parent)
+    except FileNotFoundError:
+        pass
+
+
+def refs_for(st):
+    if st.get('type') == 'fields':
+        return ['vault:' + st['name'] + ':' + f for f in st['fields']]
+    return ['vault:' + st['name']]
+
+
+def iso(ts):
+    return datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec='seconds')
+
+
+def status_payload(st):
+    out = {'ok': True, 'request_id': st['request_id'], 'name': st['name'], 'status': st['status'],
+           'type': st['type'], 'fields': st.get('fields'), 'action': st['action'],
+           'expires_at': iso(st['expires_at'])}
+    if st['status'] == 'saved':
+        out['refs'] = refs_for(st)
+        out['saved_at'] = st.get('saved_at')
+    if st.get('error'):
+        out['error'] = st['error']
+    if st.get('cloud_cleanup_pending'):
+        out['warning'] = 'CLOUD_CLEANUP_PENDING'
+    return out
+
+
+class _TryLock(_Lock):
+    """Non-blocking flock; `acquired` tells whether this process holds it."""
+
+    def __enter__(self):
+        directory = ROOT / 'locks'
+        secure_dir(directory)
+        path = directory / (hashlib.sha256(self.key.encode('utf-8')).hexdigest()[:40] + '.lock')
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.acquired = True
+        except BlockingIOError:
+            self.acquired = False
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self.acquired:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+        return False
+
+
+def finish(st, status, error=None, keep_key=False):
+    st['status'] = status
+    if error:
+        st['error'] = error
+    else:
+        st.pop('error', None)
+    st['finished_at'] = now_iso()
+    if not keep_key:
+        drop_key(st['request_id'])
+    save_state(st)
+    fields = {'request_id': st['request_id'], 'name': st['name']}
+    if error:
+        fields['error'] = error
+    _safe_audit(status, **fields)
+    return st
+
+
+def cloud_cleanup(db, st, tries=3):
+    """Clear ciphertext and mark done — only ever called after a successful local write."""
+    for attempt in range(tries):
+        try:
+            db.query('''UPDATE requests SET status = 'done', ciphertext = NULL, wrapped_key = NULL, iv = NULL
+                WHERE id = ? AND status IN ('submitted', 'done')''', (st['request_id'],))
+            st.pop('cloud_cleanup_pending', None)
+            return True
+        except VaultError:
+            if attempt + 1 < tries:
+                time.sleep(1)
+    st['cloud_cleanup_pending'] = True
+    return False
+
+
+def _decrypt_envelope(rid, row):
+    wrapped = decode64(row.get('wrapped_key'), 384)
+    iv = decode64(row.get('iv'), 12)
+    ciphertext = decode64(row.get('ciphertext'), (17, PLAINTEXT_MAX + 16))
+    pem = _read_private(request_dir(rid) / 'key.pem', 16384)
+    private = serialization.load_pem_private_key(pem, password=None)
+    aes_key = private.decrypt(wrapped, padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                                                    algorithm=hashes.SHA256(), label=None))
+    if len(aes_key) != 32:
+        raise VaultError('bad key')
+    return json.loads(AESGCM(aes_key).decrypt(iv, ciphertext, None).decode('utf-8'))
+
+
+def _validated_item(st, row, data):
+    """Return (error_code, item). Never include values in errors."""
+    if not isinstance(data, dict):
+        return 'FIELDS_MISMATCH', None
+    replace = st['action'] == 'replace'
+    if (data.get('request_id') != st['request_id'] or data.get('name') != st['name']
+            or data.get('action') != st['action'] or not isinstance(data.get('confirm_replace'), bool)
+            or (replace and (data['confirm_replace'] is not True or row.get('confirm_replace') != 1))):
+        return 'BINDING', None
+    try:
+        if st['type'] == 'single':
+            if set(data) != REQUEST_KEYS | {'value'}:
+                return 'FIELDS_MISMATCH', None
+            _check_value(data['value'], 0)
+            return None, {'value': data['value']}
+        values = data.get('fields')
+        if set(data) != REQUEST_KEYS | {'fields'} or not isinstance(values, dict) or set(values) != set(st['fields']):
+            return 'FIELDS_MISMATCH', None
+        total = 0
+        for field in st['fields']:
+            total = _check_value(values[field], total)
+        return None, {'fields': [(f, values[f]) for f in st['fields']]}
+    except CliError:
+        return 'FIELDS_MISMATCH', None
+
+
+def claim_request(db, st, row):
+    """Decrypt, validate and save one submitted request. Cloud ciphertext is only
+    cleared after write_item() (with fsync) succeeded."""
+    rid = st['request_id']
+    try:
+        data = _decrypt_envelope(rid, row)
+    except Exception:
+        return finish(st, 'failed', 'DECRYPT', keep_key=True)
+    error, item = _validated_item(st, row, data)
+    data = None
+    if error:
+        return finish(st, 'failed', error, keep_key=True)
+    try:
+        write_item(st['name'], item, 'replace' if st['action'] == 'replace' else 'add',
+                   purpose=st.get('purpose'), source=rid)
+    except CliError as exc:
+        return finish(st, 'failed', 'CONFLICT' if exc.code == 'ALREADY_EXISTS' else 'WRITE', keep_key=True)
+    except Exception:
+        return finish(st, 'failed', 'WRITE', keep_key=True)
+    finally:
+        item = None
+    # Persist "saved" before touching the cloud so a crash here never re-claims.
+    st['status'] = 'saved'
+    st['saved_at'] = now_iso()
+    st['cloud_cleanup_pending'] = True
+    st.pop('error', None)
+    save_state(st)
+    cloud_cleanup(db, st)
+    drop_key(rid)
+    save_state(st)
+    _safe_audit('saved', request_id=rid, name=st['name'], type=st['type'], fields=st.get('fields'),
+                action=st['action'])
+    return st
+
+
+def poll_once(db, rid, claim=False):
+    """Refresh one request from D1; with claim=True also take a submitted envelope."""
+    with _Lock('request:' + rid):
+        st = load_state(rid)
+        if st['status'] == 'saved' and st.get('cloud_cleanup_pending') and claim:
+            cloud_cleanup(db, st, tries=1)
+            save_state(st)
+        if st['status'] in TERMINAL:
+            return st
+        now = int(time.time())
+        rows = d1_query(db, '''SELECT status, expires_at, submitted_at, ciphertext, wrapped_key, iv, confirm_replace
+            FROM requests WHERE id = ?''', (rid,))['results']
+        row = rows[0] if rows else None
+        if row is None:
+            return finish(st, 'expired')
+        remote = row.get('status')
+        if remote == 'pending':
+            if isinstance(row.get('expires_at'), int) and row['expires_at'] <= now:
+                return finish(st, 'expired')
+            return st
+        if remote in ('expired', 'cancelled', 'locked'):
+            return finish(st, remote)
+        if remote == 'done':
+            meta = read_meta(st['name']) or {}
+            if meta.get('source') == rid:
+                st['saved_at'] = meta.get('saved_at')
+                return finish(st, 'saved')
+            return finish(st, 'failed', 'UNKNOWN')
+        if remote == 'submitted':
+            submitted = row.get('submitted_at') or now
+            if now > submitted + CLAIM_WINDOW:
+                return finish(st, 'expired')
+            if st['status'] != 'submitted':
+                st['status'] = 'submitted'
+                save_state(st)
+            if claim:
+                return claim_request(db, st, row)
+        return st
+
+
+def spawn_poller(rid):
+    if os.environ.get('VAULT_NO_POLLER') == '1':
+        return None
+    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), '_poll', rid],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True)
+    return proc.pid
+
+
+def poll_interval(elapsed):
+    override = os.environ.get('VAULT_POLL_INTERVAL')
+    if override:
+        try:
+            return max(0.05, float(override))
+        except ValueError:
+            pass
+    return 2.0 if elapsed < 30 else 5.0
+
+
+def cmd_poll(argv):
+    """Hidden: detached claimer for one request (started by request/resume)."""
+    rid = argv[0] if len(argv) == 1 else None
+    request_dir(rid)
+    with _TryLock('poller:' + rid) as lock:
+        if not lock.acquired:
+            return 0       # another claimer is already running
+        db = make_d1()
+        started = time.monotonic()
+        while True:
+            try:
+                st = poll_once(db, rid, claim=True)
+            except CliError as exc:
+                if exc.code != 'NETWORK':
+                    return exc.exit_code
+                st = load_state(rid)
+            if st['status'] in TERMINAL:
+                return 0
+            if time.time() > st['expires_at'] + CLAIM_WINDOW:
+                with _Lock('request:' + rid):
+                    st = load_state(rid)
+                    if st['status'] not in TERMINAL:
+                        finish(st, 'expired')
+                return 0
+            time.sleep(poll_interval(time.monotonic() - started))
+
+
+def _new_keypair():
+    private = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+    numbers = private.public_key().public_numbers()
+
+    def integer64(n):
+        return url64(n.to_bytes((n.bit_length() + 7) // 8, 'big'))
+    jwk = json.dumps({'kty': 'RSA', 'n': integer64(numbers.n), 'e': integer64(numbers.e), 'alg': 'RSA-OAEP-256',
+                      'ext': True, 'key_ops': ['encrypt']}, separators=(',', ':'))
+    pem = private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption())
+    return jwk, pem
+
+
+def _active_request(db, name):
+    rows = d1_query(db, "SELECT id FROM requests WHERE name = ? AND status IN ('pending', 'submitted')", (name,))['results']
+    return rows[0]['id'] if rows else None
+
+
+def cmd_request(argv):
+    parser = JsonArgumentParser(prog='vault request')
+    parser.add_argument('name')
+    parser.add_argument('--purpose')
+    parser.add_argument('--field', action='append', default=[])
+    parser.add_argument('--replace', action='store_true')
+    parser.add_argument('--ttl', type=int, default=10)
+    parser.add_argument('--requester')
+    parser.add_argument('--wait', action='store_true')
+    parser.add_argument('--timeout', type=int)
+    args = parser.parse_args(argv)
+    name = check_name(args.name)
+    purpose = (args.purpose or '').strip()
+    if not purpose or len(purpose) > 200:
+        raise CliError('BAD_ARGS', '--purpose 必填，写明用途，不超过 200 字')
+    requester = (args.requester if args.requester is not None else session_id()).strip() or 'unknown'
+    if len(requester) > 100:
+        raise CliError('BAD_ARGS', '--requester 不能超过 100 字')
+    if not 5 <= args.ttl <= 30:
+        raise CliError('BAD_ARGS', '--ttl 须在 5–30 分钟之间（默认 10）')
+    if args.timeout is not None and not 1 <= args.timeout <= 86400:
+        raise CliError('BAD_ARGS', '--timeout 须在 1–86400 秒之间')
+    fields = check_field_names(args.field) if args.field else None
+    kind = 'fields' if fields else 'single'
+
+    exists = _exists(item_path(name))
+    if exists and not args.replace:
+        raise CliError('ALREADY_EXISTS', f'{name} 已存在；如需替换请加 --replace，并由用户在页面勾选确认')
+    action = 'replace' if exists else 'add'
+    old_fields = None
+    if action == 'replace':
+        meta = read_meta(name)
+        old_fields = meta.get('fields') if isinstance(meta, dict) and not meta.get('corrupt') else None
+
+    db = make_d1()
+    link_base = base_url()
+    # Retire this name's stale rows (as the cron would) so they do not block a new request.
+    d1_query(db, "UPDATE requests SET status = 'expired' WHERE name = ? AND status = 'pending' AND expires_at <= unixepoch()", (name,))
+    d1_query(db, '''UPDATE requests SET status = 'expired', ciphertext = NULL, wrapped_key = NULL, iv = NULL
+        WHERE name = ? AND status = 'submitted' AND submitted_at <= unixepoch() - 900''', (name,))
+    active = _active_request(db, name)
+    if active:
+        raise CliError('REQUEST_IN_PROGRESS', '该名称已有进行中的请求，请复用原链接', request_id=active)
+
+    rid = 'r_' + url64(os.urandom(12))
+    token = url64(os.urandom(32))
+    jwk, pem = _new_keypair()
+    created = int(time.time())
+    expires = created + args.ttl * 60
+    directory = request_dir(rid)
+    secure_dir(directory)
+    st = {'request_id': rid, 'name': name, 'type': kind, 'fields': fields, 'old_fields': old_fields,
+          'action': action, 'purpose': purpose, 'requester': requester, 'created_at': created,
+          'expires_at': expires, 'status': 'pending'}
+    try:
+        atomic_file(directory / 'key.pem', pem, 'add')
+        pem = None
+        save_state(st)
+        try:
+            db.query('''INSERT INTO requests (id, name, type, fields, old_fields, action, purpose, requester,
+                public_jwk, entry_digest, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)''',
+                     (rid, name, kind, json.dumps(fields) if fields else None,
+                      json.dumps(old_fields) if old_fields else None, action, purpose, requester, jwk,
+                      hashlib.sha256(token.encode('ascii')).hexdigest(), created, expires))
+        except VaultError:
+            active = None
+            try:
+                active = _active_request(db, name)
+            except CliError:
+                pass
+            if active:
+                raise CliError('REQUEST_IN_PROGRESS', '该名称已有进行中的请求，请复用原链接', request_id=active) from None
+            raise CliError('NETWORK', '访问 Cloudflare D1 失败，请求未建立') from None
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    st['poller_pid'] = spawn_poller(rid)
+    save_state(st)
+    _safe_audit('request', request_id=rid, name=name, type=kind, fields=fields, action=action,
+                requester=requester, ttl_minutes=args.ttl)
+    out = {'ok': True, 'status': 'pending', 'request_id': rid, 'name': name, 'type': kind, 'fields': fields,
+           'action': action, 'expires_at': iso(expires), 'link': f'{link_base}/r#{rid}.{token}'}
+    token = None
+    if args.replace and action == 'add':
+        out['note'] = 'REPLACE_TARGET_MISSING'
+    if action == 'replace':
+        out['old_fields'] = old_fields
+        if old_fields != fields:
+            out['warning'] = 'FIELDS_CHANGED'
+    emit(out)
+    if args.wait:
+        # --wait prints a second JSON line with the final result.
+        timeout = args.timeout if args.timeout is not None else args.ttl * 60
+        return _wait(db, rid, timeout)
+    return 0
+
+
+def _wait(db, rid, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            st = poll_once(db, rid)
+        except CliError as exc:
+            if exc.code != 'NETWORK':
+                raise
+            st = load_state(rid)
+        if st['status'] in TERMINAL or time.monotonic() >= deadline:
+            break
+        time.sleep(min(poll_interval(0), max(0.05, deadline - time.monotonic())))
+    out = status_payload(st)
+    status = st['status']
+    if status == 'saved':
+        emit(out)
+        return 0
+    out['ok'] = False
+    if status == 'failed':
+        code = st.get('error') or 'FAILED'
+        out['message'] = '领取失败（不写盘、不删云端密文）；可修复后用 vault resume，或取消后重新发起'
+        emit(out)
+        return EXIT_CODES.get(code, 8)
+    if status in ('expired', 'cancelled', 'locked'):
+        out['error'] = status.upper()
+        out['message'] = {'expired': '请求已过期，问用户是否还需要再重新发起', 'cancelled': '请求已撤销',
+                          'locked': '失败次数过多，请求已锁定，可能有人在试链接'}[status]
+        emit(out)
+        return 5
+    out['error'] = 'WAIT_TIMEOUT'
+    out['message'] = '等待超时，请求仍在进行，可稍后 vault status 或再次 vault wait'
+    emit(out)
+    return 5
+
+
+def _single_id(argv, prog, extra=None):
+    parser = JsonArgumentParser(prog=prog)
+    parser.add_argument('request_id')
+    for flag in extra or ():
+        parser.add_argument(flag, type=int)
+    args = parser.parse_args(argv)
+    request_dir(args.request_id)
+    return args
+
+
+def cmd_status(argv):
+    args = _single_id(argv, 'vault status')
+    st = load_state(args.request_id)
+    out = None
+    if st['status'] not in TERMINAL:
+        try:
+            st = poll_once(make_d1(), args.request_id)
+        except CliError as exc:
+            if exc.code != 'NETWORK':
+                raise
+            out = status_payload(load_state(args.request_id))
+            out['warning'] = 'NETWORK'
+    out = out or status_payload(st)
+    if out['status'] in ('pending', 'submitted'):
+        with _TryLock('poller:' + args.request_id) as lock:
+            if lock.acquired:   # nobody holds the claimer lock -> no claimer running
+                out['claimer'] = 'stopped'
+                out['message'] = '后台领取进程未运行，请用 vault resume 继续领取'
+    emit(out)
+    return 0
+
+
+def cmd_wait(argv):
+    args = _single_id(argv, 'vault wait', ['--timeout'])
+    st = load_state(args.request_id)
+    timeout = args.timeout
+    if timeout is None:
+        timeout = max(1, int(st['expires_at'] - time.time()) + 30)
+    if not 1 <= timeout <= 86400:
+        raise CliError('BAD_ARGS', '--timeout 须在 1–86400 秒之间')
+    db = make_d1() if st['status'] not in TERMINAL else None
+    return _wait(db, args.request_id, timeout)
+
+
+def cmd_cancel(argv):
+    args = _single_id(argv, 'vault cancel')
+    rid = args.request_id
+    db = make_d1()
+    with _Lock('request:' + rid):
+        st = load_state(rid)
+        # A failed claim can still be cancelled: that drops the cloud ciphertext and the local key.
+        if st['status'] in TERMINAL and st['status'] != 'failed':
+            raise CliError('ALREADY_FINISHED', f'请求已结束（{st["status"]}），无需撤销', status=st['status'])
+        result = d1_query(db, '''UPDATE requests SET status = 'cancelled', ciphertext = NULL, wrapped_key = NULL, iv = NULL
+            WHERE id = ? AND status IN ('pending', 'submitted')''', (rid,))
+        if changes(result) != 1:
+            rows = d1_query(db, 'SELECT status FROM requests WHERE id = ?', (rid,))['results']
+            remote = rows[0]['status'] if rows else 'expired'
+            if remote in ('expired', 'cancelled', 'locked'):
+                finish(st, remote)
+                raise CliError('ALREADY_FINISHED', f'请求已结束（{remote}），无需撤销', status=remote)
+            raise CliError('ALREADY_FINISHED', '请求已在保存中，无法撤销', status=remote)
+        finish(st, 'cancelled')
+    emit(status_payload(st))
+    return 0
+
+
+def cmd_resume(argv):
+    args = _single_id(argv, 'vault resume')
+    rid = args.request_id
+    db = make_d1()
+    with _Lock('request:' + rid):
+        st = load_state(rid)
+        if st['status'] in ('expired', 'cancelled', 'locked'):
+            raise CliError(st['status'].upper(), f'请求已结束（{st["status"]}），请重新发起', status=st['status'])
+        if st['status'] == 'failed':
+            if not _exists(request_dir(rid) / 'key.pem'):
+                raise CliError('EXPIRED', '请求私钥已删除，无法继续领取，请重新发起', status='failed')
+            st['status'] = 'pending'
+            st.pop('error', None)
+            save_state(st)
+            _safe_audit('resume', request_id=rid, name=st['name'])
+    st = poll_once(db, rid, claim=True)
+    if st['status'] not in TERMINAL:
+        st['poller_pid'] = spawn_poller(rid)
+        with _Lock('request:' + rid):
+            fresh = load_state(rid)
+            fresh['poller_pid'] = st['poller_pid']
+            save_state(fresh)
+            st = fresh
+    emit(status_payload(st))
+    return 0
+
+
+def gc_requests(now=None):
+    """Delete request keys once the claim window is over; drop old terminal state dirs."""
+    now = time.time() if now is None else now
+    base = ROOT / 'requests'
+    removed = 0
+    try:
+        entries = list(os.scandir(base))
+    except OSError:
+        return 0
+    for entry in entries:
+        if not REQUEST_ID.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
+            continue
+        try:
+            st = load_state(entry.name)
+        except CliError:
+            continue
+        over = now > st.get('expires_at', 0) + CLAIM_WINDOW
+        try:
+            if over and (Path(entry.path) / 'key.pem').exists():
+                with _TryLock('request:' + entry.name) as lock:
+                    if lock.acquired:
+                        st = load_state(entry.name)
+                        if st['status'] not in TERMINAL:
+                            finish(st, 'expired')
+                        else:
+                            drop_key(entry.name)
+                        removed += 1
+            elif over and st['status'] in TERMINAL and now - (Path(entry.path) / 'state.json').stat().st_mtime > 7 * 86400:
+                shutil.rmtree(entry.path, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 V2_HANDLERS = {'run': cmd_run, 'list': cmd_list, 'delete': cmd_delete, 'allow': cmd_allow,
-               'allowlist': cmd_allowlist, 'audit': cmd_audit, 'gc': cmd_gc}
+               'allowlist': cmd_allowlist, 'audit': cmd_audit, 'gc': cmd_gc,
+               'request': cmd_request, 'status': cmd_status, 'wait': cmd_wait, 'cancel': cmd_cancel,
+               'resume': cmd_resume, '_poll': cmd_poll}
 
 
 def v2_main(argv):
@@ -1445,9 +2069,11 @@ def main(argv=None):
     if not argv or argv[0] != 'gc':
         try:
             gc()  # every invocation cleans run temp dirs left by a SIGKILLed CLI
+            gc_requests()
         except Exception:
             pass
-    if argv and argv[0] in V2_COMMANDS:
+    # `status` with no argument is the legacy vault status; `status REQUEST_ID` is V2.
+    if argv and (argv[0] in V2_COMMANDS or argv[0] == '_poll') and not (argv[0] == 'status' and len(argv) == 1):
         return v2_main(argv)
     if argv and argv[0] in LEGACY_COMMANDS:
         return legacy_main(argv)

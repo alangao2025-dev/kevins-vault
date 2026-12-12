@@ -3,7 +3,7 @@
     "composite": true, "tsBuildInfoFile": "node_modules/.tmp/worker.tsbuildinfo",
     "target": "ES2022", "lib": ["ES2022"], "module": "ESNext",
     "moduleResolution": "bundler", "strict": true, "skipLibCheck": true,
-    "noEmit": true, "isolatedModules": true, "types": ["@cloudflare/workers-types"]
+    "noEmit": true, "isolatedModules": true, "resolveJsonModule": true, "types": ["@cloudflare/workers-types"]
   },
-  "include": ["worker"]
+  "include": ["worker", "worker/*.json"]
 }

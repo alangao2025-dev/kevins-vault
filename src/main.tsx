@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
+import { RequestPage } from "./request";
 
 const LIMIT = 8192;
 const ID_PATTERN = /^[a-z][a-z0-9_-]*(\/[a-z][a-z0-9_-]*){0,3}$/;
@@ -126,4 +127,6 @@ function App() {
   </main>;
 }
 
-createRoot(document.getElementById("root")!).render(<App />);
+// "/r" is the V2 one-time entry page; "/" keeps the legacy flow until stage 3.
+const isRequestPage = window.location.pathname.replace(/\/+$/, "") === "/r";
+createRoot(document.getElementById("root")!).render(isRequestPage ? <RequestPage /> : <App />);

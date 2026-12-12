@@ -45,3 +45,26 @@ python3 scripts/test_v2_local.py -v   # L1-L35, uses a temporary VAULT_HOME only
 ```
 
 There is deliberately no get/show/export/set command. Values are written only through `vault.write_item()` (the phase-2 claimer); `VAULT_HOME` overrides the data directory for tests. `run` never uses a shell, strips `CLOUDFLARE_*` and `KEVINS_VAULT_CONFIG` from the child environment, redacts every field value of every referenced item (plus Base64/URL-safe Base64/URL-encoding/hex/JSON-escape variants and multi-line lines of 8+ chars) in stdout and stderr, kills the whole process group on `--timeout` (exit 124) and removes temp files on exit, error, timeout and SIGINT/SIGTERM/SIGHUP.
+
+## V2 stage 2: on-demand entry (`request`)
+
+See `docs/保险箱工具方案-V2.md` §4 and §8. Needs migration `0004_requests.sql` and the Worker with `/api/r/view` + `/api/r/submit` deployed (not yet deployed — deployment needs separate user approval).
+
+```sh
+./scripts/run.sh request github/pat --purpose "给仓库开 PR 用"                          # single value
+./scripts/run.sh request mail/163 --purpose "..." --field username --field password    # multi-field (2–10 fields)
+./scripts/run.sh request mail/163 --purpose "..." --replace --field username --field password [--ttl 5-30] [--requester NAME]
+./scripts/run.sh request NAME --purpose "..." --wait [--timeout SEC]   # prints the request line, then a second line with the result
+./scripts/run.sh status REQUEST_ID      # pending/submitted/saved/expired/cancelled/locked/failed (+error); exit 0
+./scripts/run.sh wait REQUEST_ID [--timeout SEC]   # exit 0 saved; 5 expired/cancelled/locked/WAIT_TIMEOUT; 8/4 failed
+./scripts/run.sh cancel REQUEST_ID      # link dies immediately; also allowed for a failed claim
+./scripts/run.sh resume REQUEST_ID      # retry a failed/stopped claim (within 15 min of submit)
+python3 scripts/test_v2_request.py -v      # offline SQL + CLI (SQLite stands in for D1)
+python3 scripts/test_v2_e2e_local.py -v    # wrangler dev --local end-to-end, temporary local D1
+```
+
+- `request` makes an RSA-3072 key per request (`requests/<id>/key.pem`, 600, dir 700), stores only the SHA-256 of the 32-byte entry token in D1, and returns the link `https://kevins-vault.accrepo.com/r#<id>.<token>` (the token is never stored locally). It then starts a detached claimer (`vault _poll <id>`).
+- The claimer polls D1 directly (2 s, after 30 s every 5 s; no claim endpoint exists), decrypts, checks the binding (`request_id`/`name`/`action`, `confirm_replace` for replace) and the exact field set (no missing, extra or empty values), writes through `write_item()` (add = no-clobber, replace = whole item), and **only after the write and fsync succeed** clears the ciphertext and marks the row `done`. Any failure leaves the cloud ciphertext in place (`failed` + `DECRYPT`/`BINDING`/`FIELDS_MISMATCH`/`CONFLICT`/`WRITE`) and keeps the key for `resume`. If cleanup fails after saving: `saved` + `CLOUD_CLEANUP_PENDING` (cron clears within 15 min).
+- The key file is deleted when the request ends (saved/expired/cancelled/locked); for `failed` it is kept for `resume` until 15 minutes after expiry, then `gc` (run by every command) deletes it.
+- `status` with no argument is still the legacy vault status.
+- Test-only environment: `VAULT_D1_SQLITE=<sqlite file>` replaces the D1 HTTP API (unit tests, or miniflare's local D1 file); `VAULT_BASE_URL=http://localhost:PORT` changes the link base; `VAULT_POLL_INTERVAL` (seconds) and `VAULT_NO_POLLER=1` control the claimer. Never set these in production use.

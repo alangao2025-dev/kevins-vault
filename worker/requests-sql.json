@@ -1,0 +1,14 @@
+{
+  "_comment": "SQL used by the Worker for /api/r/* and cron. Shared with scripts/test_v2_request.py so the offline tests exercise the exact statements. Numbered parameters: ?1 request id, ?2 entry token SHA-256 (hex), ...",
+  "view": "SELECT name, type, fields, old_fields, purpose, action, requester, expires_at, public_jwk FROM requests WHERE id = ?1 AND entry_digest = ?2 AND status = 'pending' AND attempts < 5 AND expires_at > unixepoch()",
+  "submit": "UPDATE requests SET status = 'submitted', submitted_at = unixepoch(), ciphertext = ?3, wrapped_key = ?4, iv = ?5, confirm_replace = ?6 WHERE id = ?1 AND entry_digest = ?2 AND status = 'pending' AND attempts < 5 AND expires_at > unixepoch() AND (action = 'add' OR ?6 = 1) RETURNING id",
+  "classify": "SELECT status, action, entry_digest = ?2 AS token_ok, expires_at > unixepoch() AS live, attempts FROM requests WHERE id = ?1",
+  "fail": "UPDATE requests SET attempts = attempts + 1, status = CASE WHEN attempts + 1 >= 5 THEN 'locked' ELSE status END WHERE id = ?1 AND status = 'pending'",
+  "rate": "INSERT INTO submission_limits (client_hash, minute, hits) VALUES (?1, ?2, 1) ON CONFLICT(client_hash, minute) DO UPDATE SET hits = hits + 1 RETURNING hits",
+  "cron": [
+    "UPDATE requests SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?1",
+    "UPDATE requests SET status = 'expired', ciphertext = NULL, wrapped_key = NULL, iv = NULL WHERE status = 'submitted' AND submitted_at <= ?1 - 900",
+    "UPDATE requests SET ciphertext = NULL, wrapped_key = NULL, iv = NULL WHERE status IN ('done', 'expired', 'cancelled', 'locked') AND ciphertext IS NOT NULL",
+    "DELETE FROM requests WHERE status IN ('done', 'expired', 'cancelled', 'locked') AND created_at <= ?1 - 604800"
+  ]
+}
