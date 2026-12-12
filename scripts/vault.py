@@ -1,14 +1,27 @@
 #!/usr/bin/env python3
-"""Local operator CLI; never sends private keys or decrypted values to Cloudflare."""
+"""Local vault CLI; never sends private keys or decrypted values to Cloudflare.
+
+V2 stage 1 commands: run, list, delete, allow, allowlist, audit, gc (see
+docs/保险箱工具方案-V2.md). Legacy commands open/close/status/issue/reissue/claim
+are kept unchanged until stage 3."""
 
 import argparse
 import base64
+import binascii
+import datetime
+import errno
+import fcntl
 import json
 import hashlib
 import os
 from pathlib import Path
 import re
+import secrets as pysecrets
+import selectors
+import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -18,7 +31,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-ROOT = Path('/root/.local/share/kevins-vault')
+DEFAULT_ROOT = Path('/root/.local/share/kevins-vault')
+# VAULT_HOME overrides the data directory (tests use a temporary directory).
+ROOT = Path(os.environ.get('VAULT_HOME') or DEFAULT_ROOT).absolute()
 KEY = ROOT / 'private.pem'
 SECRETS = ROOT / 'secrets'
 API = 'https://api.cloudflare.com/client/v4'
@@ -284,8 +299,1111 @@ def close_vault(db):
     print('Vault closed. Saved secrets retained.')
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Local Kevin\'s Vault operator')
+# ---------------------------------------------------------------------------
+# V2 stage 1 (docs/保险箱工具方案-V2.md §2, §3, §5, §10.1): local storage,
+# run-on-behalf and management commands. Nothing here ever prints, logs or
+# audits a credential value; values only reach the child process of `run`
+# (environment or a private temp file) and are redacted from its output.
+# ---------------------------------------------------------------------------
+
+NAME = re.compile(r'[a-z][a-z0-9_-]*(?:/[a-z][a-z0-9_-]*){1,3}', re.ASCII)
+FIELD = re.compile(r'[a-z][a-z0-9_-]{0,31}', re.ASCII)
+ENV_VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*', re.ASCII)
+CMD_NAME = re.compile(r'[A-Za-z0-9._+-]{1,64}', re.ASCII)
+PREFIX = re.compile(r'[a-z0-9_/-]{0,100}', re.ASCII)
+MAX_NAME = 100
+MAX_FIELDS = 10
+MAX_VALUE = 8192
+MAX_TOTAL = 32768
+MAX_ITEM_FILE = 256 * 1024
+SHORT_VALUE = 6
+MULTILINE_MIN = 8
+RUN_PREFIX = 'kevins-vault-run-'
+SHM = Path('/dev/shm')
+GC_AGE = 3600
+# Operator variables loaded by run.sh must never reach the child of `vault run`.
+STRIP_ENV_PREFIXES = ('CLOUDFLARE_',)
+STRIP_ENV = frozenset({'KEVINS_VAULT_CONFIG'})
+V2_COMMANDS = ('run', 'list', 'delete', 'allow', 'allowlist', 'audit', 'gc')
+LEGACY_COMMANDS = ('open', 'close', 'status', 'issue', 'reissue', 'claim')
+
+EXIT_CODES = {
+    'BAD_ARGS': 2, 'BAD_NAME': 2, 'BAD_FIELD': 2, 'BAD_VALUE': 2, 'REASON_REQUIRED': 2,
+    'NOT_FOUND': 3, 'FIELD_REQUIRED': 3, 'FIELD_NOT_FOUND': 3,
+    'ALREADY_EXISTS': 4,
+    'CMD_NOT_ALLOWED': 6,
+    'CORRUPT': 8, 'WRITE': 8, 'INTERNAL': 8,
+    'COMMAND_NOT_EXECUTABLE': 126, 'COMMAND_NOT_FOUND': 127,
+}
+
+
+class CliError(VaultError):
+    """Error with a stable code; message and extras must never contain values."""
+
+    def __init__(self, code, message, **extra):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.extra = extra
+        self.exit_code = EXIT_CODES.get(code, 8)
+
+    def payload(self):
+        out = {'ok': False, 'error': self.code}
+        out.update(self.extra)
+        out['message'] = self.message
+        return out
+
+
+class _Interrupted(BaseException):
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+
+
+def now_iso():
+    return datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def session_id():
+    for key in ('PI_SESSION_ID', 'VAULT_SESSION', 'SESSION_ID'):
+        value = os.environ.get(key)
+        if value:
+            return value[:64]
+    return 'unknown'
+
+
+# --- names, fields, references ---------------------------------------------
+
+def check_name(name):
+    if not isinstance(name, str) or len(name) > MAX_NAME or not NAME.fullmatch(name):
+        raise CliError('BAD_NAME', '名称须为 2–4 段，每段小写字母开头，只含小写字母、数字、_、-，总长不超过 100，如 mail/163')
+    return name
+
+
+def check_field(field):
+    if not isinstance(field, str) or not FIELD.fullmatch(field):
+        raise CliError('BAD_FIELD', '字段名须小写字母开头，只含小写字母、数字、_、-，长度不超过 32')
+    return field
+
+
+def check_field_names(names):
+    """Validate a declared multi-field set (also used by phase-2 `request --field`)."""
+    names = list(names)
+    for field in names:
+        check_field(field)
+    if len(set(names)) != len(names):
+        raise CliError('BAD_FIELD', '字段名不能重复')
+    if len(names) < 2:
+        raise CliError('BAD_FIELD', '多字段凭据至少要 2 个字段；只有 1 个值时请用单值凭据')
+    if len(names) > MAX_FIELDS:
+        raise CliError('BAD_FIELD', '一项凭据最多 10 个字段')
+    return names
+
+
+def parse_ref(ref):
+    """`名称` or `名称:字段` -> (name, field or None)."""
+    if not isinstance(ref, str):
+        raise CliError('BAD_ARGS', '引用须为 名称 或 名称:字段')
+    name, sep, field = ref.partition(':')
+    check_name(name)
+    if sep:
+        check_field(field)
+        return name, field
+    return name, None
+
+
+def ref_label(name, field):
+    return name + ':' + field if field else name
+
+
+# --- paths and low-level file helpers ---------------------------------------
+
+def item_path(name):
+    return ROOT / 'secrets' / (check_name(name) + '.json')
+
+
+def meta_path(name):
+    return ROOT / 'secrets' / '.meta' / (check_name(name) + '.json')
+
+
+def config_path():
+    return ROOT / 'config.json'
+
+
+def audit_path():
+    return ROOT / 'audit.jsonl'
+
+
+def _fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _exists(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _read_private(path, limit):
+    """Read an owner-only regular file without following symlinks."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise VaultError('Unsafe file')
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise VaultError('File too large')
+            chunks.append(chunk)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _write_json_atomic(path, obj):
+    """Replace (or create) a small non-secret JSON file atomically, mode 600."""
+    secure_dir(path.parent)
+    data = (json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+    fd, name = tempfile.mkstemp(prefix='.vault-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as file:
+            os.fchmod(file.fileno(), 0o600)
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(name, path)
+        name = None
+        _fsync_dir(path.parent)
+    finally:
+        if name and os.path.exists(name):
+            os.unlink(name)
+
+
+class _Lock:
+    """Exclusive flock per name (locks/ is 700, lock files 600)."""
+
+    def __init__(self, key):
+        self.key = key
+        self.fd = None
+
+    def __enter__(self):
+        directory = ROOT / 'locks'
+        secure_dir(directory)
+        path = directory / (hashlib.sha256(self.key.encode('utf-8')).hexdigest()[:40] + '.lock')
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        os.fchmod(self.fd, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+        return False
+
+
+# --- item validation ---------------------------------------------------------
+
+def _check_value(value, total):
+    if not isinstance(value, str) or value == '' or '\x00' in value:
+        raise CliError('BAD_VALUE', '值必须是非空文本')
+    try:
+        size = len(value.encode('utf-8'))
+    except UnicodeEncodeError:
+        raise CliError('BAD_VALUE', '值必须是有效的 UTF-8 文本') from None
+    if size > MAX_VALUE:
+        raise CliError('BAD_VALUE', '每个值不能超过 8192 字节')
+    if total + size > MAX_TOTAL:
+        raise CliError('BAD_VALUE', '一项凭据的值合计不能超过 32768 字节')
+    return total + size
+
+
+def normalize_item(item):
+    """Accept {'value': str} or {'fields': dict | [(field, value), ...]} -> stored form."""
+    if isinstance(item, str):
+        item = {'value': item}
+    if not isinstance(item, dict):
+        raise CliError('BAD_VALUE', '凭据须为单值或字段集合')
+    if 'value' in item and 'fields' not in item:
+        _check_value(item['value'], 0)
+        return {'version': 1, 'type': 'single', 'value': item['value']}
+    if 'fields' in item and 'value' not in item:
+        raw = item['fields']
+        pairs = list(raw.items()) if isinstance(raw, dict) else list(raw) if isinstance(raw, (list, tuple)) else None
+        if pairs is None or not all(isinstance(p, (list, tuple)) and len(p) == 2 for p in pairs):
+            raise CliError('BAD_FIELD', '字段集合格式不正确')
+        names = check_field_names([p[0] for p in pairs])
+        total = 0
+        for _, value in pairs:
+            total = _check_value(value, total)
+        return {'version': 1, 'type': 'fields', 'fields': {k: v for k, v in pairs}, '_order': names}
+    raise CliError('BAD_VALUE', '凭据须为单值（value）或多字段（fields）之一')
+
+
+def _validate_stored(data):
+    """Validate a decoded item file; any problem means CORRUPT."""
+    try:
+        if not isinstance(data, dict) or data.get('version') != 1:
+            raise ValueError
+        if data.get('type') == 'single' and set(data) == {'version', 'type', 'value'}:
+            _check_value(data['value'], 0)
+            return data
+        if data.get('type') == 'fields' and set(data) == {'version', 'type', 'fields'} and isinstance(data['fields'], dict):
+            check_field_names(list(data['fields']))
+            total = 0
+            for value in data['fields'].values():
+                total = _check_value(value, total)
+            return data
+    except CliError:
+        pass
+    raise ValueError
+
+
+def item_field_names(data):
+    return list(data['fields']) if data['type'] == 'fields' else None
+
+
+def item_values(name, data):
+    """[(label, value)] for every value of the item."""
+    if data['type'] == 'single':
+        return [(name, data['value'])]
+    return [(ref_label(name, f), v) for f, v in data['fields'].items()]
+
+
+# --- storage layer -----------------------------------------------------------
+
+def read_meta(name):
+    path = meta_path(name)
+    try:
+        meta = json.loads(_read_private(path, 65536).decode('utf-8'))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, VaultError):
+        return {'name': name, 'corrupt': True}
+    return meta if isinstance(meta, dict) else {'name': name, 'corrupt': True}
+
+
+def read_item(name):
+    """Return the stored item dict. Never put its values in errors or output."""
+    path = item_path(name)
+    try:
+        raw = _read_private(path, MAX_ITEM_FILE)
+    except FileNotFoundError:
+        raise CliError('NOT_FOUND', f'没有名为 {name} 的凭据，可用 vault request 发起录入') from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CliError('CORRUPT', f'{name} 的凭据文件不安全（符号链接），建议删除后重录') from None
+        raise CliError('CORRUPT', f'{name} 的凭据文件无法读取') from None
+    except VaultError:
+        raise CliError('CORRUPT', f'{name} 的凭据文件不安全或过大，建议删除后重录') from None
+    try:
+        return _validate_stored(json.loads(raw.decode('utf-8')))
+    except (ValueError, UnicodeDecodeError):
+        raise CliError('CORRUPT', f'{name} 的凭据文件已损坏，建议删除后重录') from None
+    finally:
+        raw = None
+
+
+def write_item(name, item, action, purpose=None, source=None):
+    """Only write path for values (phase-2 claimer uses it; no CLI command does).
+
+    action 'add': no-clobber (hard link); 'replace': whole-item atomic rename,
+    every field replaced together, allow_cmds kept. Replace of a missing item is
+    an add with note REPLACE_TARGET_MISSING.
+    """
+    check_name(name)
+    if action not in ('add', 'replace'):
+        raise CliError('BAD_ARGS', 'action 只能是 add 或 replace')
+    if purpose is not None and (not isinstance(purpose, str) or len(purpose) > 200):
+        raise CliError('BAD_ARGS', '用途不能超过 200 字')
+    if source is not None and (not isinstance(source, str) or len(source) > 64):
+        raise CliError('BAD_ARGS', '来源格式不正确')
+    data = normalize_item(item)
+    order = data.pop('_order', None)
+    blob = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    data = None
+    fields = order if order else None
+    kind = 'fields' if fields else 'single'
+    path = item_path(name)
+    result = {'name': name, 'type': kind, 'fields': fields}
+    try:
+        with _Lock('item:' + name):
+            secure_dir(path.parent)
+            exists = _exists(path)
+            old_meta = read_meta(name) if exists else None
+            allow_cmds = None
+            if action == 'add' or not exists:
+                if exists:
+                    raise CliError('ALREADY_EXISTS', f'{name} 已存在；如需替换请加 --replace，并由用户在页面勾选确认')
+                try:
+                    atomic_file(path, blob, 'add')
+                except FileExistsError:
+                    raise CliError('ALREADY_EXISTS', f'{name} 已存在；如需替换请加 --replace，并由用户在页面勾选确认') from None
+                result['action'] = 'add'
+                if action == 'replace':
+                    result['note'] = 'REPLACE_TARGET_MISSING'
+            else:
+                atomic_file(path, blob, 'modify')
+                result['action'] = 'replace'
+                if isinstance(old_meta, dict) and not old_meta.get('corrupt'):
+                    old_fields = old_meta.get('fields')
+                    allow_cmds = old_meta.get('allow_cmds')
+                    result['old_fields'] = old_fields
+                    if old_fields != fields:
+                        result['warning'] = 'FIELDS_CHANGED'
+            _fsync_dir(path.parent)
+            meta = {'name': name, 'type': kind, 'fields': fields, 'purpose': purpose,
+                    'saved_at': now_iso(), 'source': source, 'allow_cmds': allow_cmds}
+            _write_json_atomic(meta_path(name), meta)
+    except CliError:
+        raise
+    except VaultError:
+        raise CliError('WRITE', f'{name} 写盘失败（目标不安全）') from None
+    except OSError:
+        raise CliError('WRITE', f'{name} 写盘失败，原有内容未改动') from None
+    finally:
+        blob = None
+    return result
+
+
+def delete_item(name):
+    """Remove the item file and its metadata."""
+    path, mpath = item_path(name), meta_path(name)
+    with _Lock('item:' + name):
+        meta = read_meta(name)
+        has_item = _exists(path)
+        if not has_item and meta is None:
+            raise CliError('NOT_FOUND', f'没有名为 {name} 的凭据')
+        kind, fields = None, None
+        if isinstance(meta, dict) and not meta.get('corrupt'):
+            kind, fields = meta.get('type'), meta.get('fields')
+        try:
+            if has_item:
+                info = path.lstat()
+                if stat.S_ISDIR(info.st_mode):
+                    raise CliError('CORRUPT', f'{name} 的凭据路径不是文件')
+                path.unlink()
+                _fsync_dir(path.parent)
+            mpath.unlink(missing_ok=True)
+            _fsync_dir(mpath.parent)
+        except OSError:
+            raise CliError('WRITE', f'删除 {name} 失败') from None
+    return {'deleted': name, 'type': kind, 'fields': fields}
+
+
+def update_meta(name, **changes):
+    with _Lock('item:' + name):
+        meta = read_meta(name)
+        if meta is None or not _exists(item_path(name)):
+            raise CliError('NOT_FOUND', f'没有名为 {name} 的凭据，可用 vault request 发起录入')
+        if meta.get('corrupt'):
+            raise CliError('CORRUPT', f'{name} 的元数据已损坏，建议删除后重录')
+        meta.update(changes)
+        _write_json_atomic(meta_path(name), meta)
+        return meta
+
+
+def iter_meta():
+    base = ROOT / 'secrets' / '.meta'
+    if not base.is_dir() or base.is_symlink():
+        return
+    for directory, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
+        for file in sorted(files):
+            if not file.endswith('.json') or file.startswith('.'):
+                continue
+            name = os.path.relpath(os.path.join(directory, file), base)[:-5]
+            if len(name) > MAX_NAME or not NAME.fullmatch(name):
+                continue
+            if not _exists(item_path(name)):
+                continue
+            yield name, read_meta(name)
+
+
+def read_config():
+    try:
+        config = json.loads(_read_private(config_path(), 65536).decode('utf-8'))
+        if isinstance(config, dict):
+            return config
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, VaultError):
+        pass
+    return {}
+
+
+def allowlist_state():
+    return 'on' if read_config().get('allowlist') == 'on' else 'off'
+
+
+# --- audit -------------------------------------------------------------------
+
+def audit(event, **fields):
+    record = {'ts': now_iso(), 'event': event, 'session': session_id()}
+    record.update(fields)
+    line = (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+    secure_dir(ROOT)
+    path = audit_path()
+    with _Lock('audit'):
+        try:
+            info = path.lstat()
+            stamp = time.localtime(info.st_mtime)
+            if (stamp.tm_year, stamp.tm_mon) != time.localtime()[:2]:
+                rotated = ROOT / ('audit-%04d-%02d.jsonl' % (stamp.tm_year, stamp.tm_mon))
+                if not _exists(rotated):
+                    os.rename(path, rotated)
+        except FileNotFoundError:
+            pass
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def redact_text(text, secrets):
+    if not secrets or not text:
+        return text
+    redactor = Redactor(secrets)
+    out = redactor.feed(text.encode('utf-8')) + redactor.flush()
+    return out.decode('utf-8', 'replace')
+
+
+def check_reason(reason):
+    if not isinstance(reason, str) or not reason.strip():
+        raise CliError('REASON_REQUIRED', 'delete/allow/allowlist on|off 必须用 --reason 写明用户的指令')
+    if len(reason) > 500:
+        raise CliError('BAD_ARGS', '--reason 不能超过 500 字')
+    return reason.strip()
+
+
+# --- redaction ---------------------------------------------------------------
+
+def value_variants(value):
+    raw = value.encode('utf-8')
+    out = {raw}
+    for encoded in (base64.b64encode(raw), base64.urlsafe_b64encode(raw)):
+        out.add(encoded)
+        out.add(encoded.rstrip(b'='))
+    for quoted in (parse.quote(value, safe=''), parse.quote_plus(value, safe='')):
+        out.add(quoted.encode('ascii'))
+        out.add(re.sub(r'%[0-9A-F]{2}', lambda m: m.group(0).lower(), quoted).encode('ascii'))
+    out.add(raw.hex().encode('ascii'))
+    out.add(raw.hex().upper().encode('ascii'))
+    # JSON string escaping (\uXXXX) is a common accidental encoding too.
+    out.add(json.dumps(value)[1:-1].encode('ascii'))
+    if '\n' in value:
+        for line in value.splitlines():
+            line = line.strip('\r')
+            if len(line) >= MULTILINE_MIN:
+                out.add(line.encode('utf-8'))
+    out.discard(b'')
+    return out
+
+
+class Redactor:
+    """Streaming replacement of every value and its encodings, longest first.
+
+    Keeps (longest pattern - 1) bytes of tail so a value split across reads is
+    still caught; never emits a prefix of a possible match.
+    """
+
+    def __init__(self, secrets):
+        patterns = {}
+        for label, value in sorted(secrets, key=lambda s: -len(s[1])):
+            for variant in value_variants(value):
+                patterns.setdefault(variant, label)
+        self.patterns = sorted(((p, ('[REDACTED:' + l + ']').encode('utf-8')) for p, l in patterns.items()),
+                               key=lambda pl: -len(pl[0]))
+        self.keep = max((len(p) for p, _ in self.patterns), default=1) - 1
+        self.pending = b''
+        self.count = 0
+
+    def _scan(self, data):
+        taken = bytearray(len(data))
+        matches = []
+        for pattern, label in self.patterns:
+            start = 0
+            while True:
+                i = data.find(pattern, start)
+                if i < 0:
+                    break
+                j = i + len(pattern)
+                if any(taken[i:j]):
+                    start = i + 1
+                    continue
+                taken[i:j] = b'\x01' * len(pattern)
+                matches.append((i, j, label))
+                start = j
+        matches.sort()
+        return matches
+
+    def _render(self, data, matches):
+        out, pos = [], 0
+        for i, j, label in matches:
+            out.append(data[pos:i])
+            out.append(label)
+            pos = j
+        out.append(data[pos:])
+        self.count += len(matches)
+        return b''.join(out)
+
+    def feed(self, chunk):
+        if not self.patterns:
+            return chunk
+        data = self.pending + chunk
+        cut = max(0, len(data) - self.keep)
+        matches = self._scan(data)
+        for i, j, _ in matches:
+            if i < cut < j:
+                cut = i
+        self.pending = data[cut:]
+        return self._render(data[:cut], [m for m in matches if m[1] <= cut])
+
+    def flush(self):
+        data, self.pending = self.pending, b''
+        if not data:
+            return b''
+        return self._render(data, self._scan(data))
+
+
+# --- gc ----------------------------------------------------------------------
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def gc(max_age=GC_AGE):
+    """Remove leftover run temp dirs (and stale write temps) older than max_age."""
+    removed = 0
+    now = time.time()
+    uid = os.getuid()
+    for base in (SHM, ROOT / 'tmp'):
+        try:
+            entries = list(os.scandir(base))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.startswith(RUN_PREFIX):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or now - info.st_mtime <= max_age:
+                continue
+            owner = entry.name[len(RUN_PREFIX):].split('-', 1)[0]
+            if owner.isdigit() and int(owner) != os.getpid() and _pid_alive(int(owner)):
+                continue  # a long-running `vault run` still owns it
+            shutil.rmtree(entry.path, ignore_errors=True)
+            if not os.path.lexists(entry.path):
+                removed += 1
+    secrets_root = ROOT / 'secrets'
+    if secrets_root.is_dir() and not secrets_root.is_symlink():
+        for directory, dirs, files in os.walk(secrets_root):
+            for file in files:
+                if file.startswith('.vault-'):
+                    full = os.path.join(directory, file)
+                    try:
+                        if now - os.lstat(full).st_mtime > max_age:
+                            os.unlink(full)
+                            removed += 1
+                    except OSError:
+                        pass
+    return removed
+
+
+# --- argument parsing --------------------------------------------------------
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault('add_help', False)
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        raise CliError('BAD_ARGS', '参数错误：' + message)
+
+
+RUN_USAGE = '用法：vault run [--env 变量=引用]... [--file 变量=引用]... [--timeout 秒] [--max-output 字节] [--json] -- 命令 参数...'
+
+
+def _parse_run_args(argv):
+    if '--' not in argv:
+        raise CliError('BAD_ARGS', RUN_USAGE)
+    k = argv.index('--')
+    parser = JsonArgumentParser(prog='vault run')
+    parser.add_argument('--env', action='append', default=[])
+    parser.add_argument('--file', action='append', default=[])
+    parser.add_argument('--timeout', type=int, default=600)
+    parser.add_argument('--max-output', type=int, default=65536)
+    parser.add_argument('--json', action='store_true')
+    args = parser.parse_args(argv[:k])
+    args.command = argv[k + 1:]
+    if not args.command or not args.command[0]:
+        raise CliError('BAD_ARGS', RUN_USAGE)
+    if not 1 <= args.timeout <= 86400:
+        raise CliError('BAD_ARGS', '--timeout 须在 1–86400 秒之间')
+    if not 1 <= args.max_output <= 64 * 1024 * 1024:
+        raise CliError('BAD_ARGS', '--max-output 须在 1–67108864 字节之间')
+    bindings, seen = [], set()
+    for kind, specs in (('env', args.env), ('file', args.file)):
+        for spec in specs:
+            var, sep, ref = spec.partition('=')
+            if not sep or not ENV_VAR.fullmatch(var):
+                raise CliError('BAD_ARGS', f'--{kind} 须写成 变量=引用，变量名只含字母、数字、_')
+            if var in seen:
+                raise CliError('BAD_ARGS', f'变量 {var} 重复')
+            seen.add(var)
+            name, field = parse_ref(ref)
+            bindings.append((kind, var, name, field))
+    args.bindings = bindings
+    return args
+
+
+# --- vault run -----------------------------------------------------------------
+
+def _resolve(bindings, items):
+    """Resolve each binding to a value; raise before anything is executed."""
+    resolved = []
+    for kind, var, name, field in bindings:
+        data = items[name]
+        if data['type'] == 'fields':
+            available = '、'.join(data['fields'])
+            if field is None:
+                raise CliError('FIELD_REQUIRED', f'{name} 是多字段凭据，请写成 {name}:字段，可用字段：{available}')
+            if field not in data['fields']:
+                raise CliError('FIELD_NOT_FOUND', f'{name} 没有字段 {field}，可用字段：{available}')
+            value = data['fields'][field]
+        else:
+            if field is not None:
+                raise CliError('FIELD_NOT_FOUND', f'{name} 是单值凭据，没有字段 {field}，请直接写 {name}')
+            value = data['value']
+        resolved.append((kind, var, ref_label(name, field), value))
+    return resolved
+
+
+def _make_run_dir():
+    prefix = f'{RUN_PREFIX}{os.getpid()}-'
+    try:
+        if SHM.is_dir() and os.access(SHM, os.W_OK | os.X_OK):
+            return Path(tempfile.mkdtemp(prefix=prefix, dir=SHM)), None
+    except OSError:
+        pass
+    base = ROOT / 'tmp'
+    secure_dir(base)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=base)), {'code': 'TMP_ON_DISK'}
+
+
+def _kill_group(proc):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        if sig == signal.SIGTERM:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def cmd_run(argv):
+    args = _parse_run_args(argv)
+    program = os.path.basename(args.command[0])
+    refs = [ref_label(name, field) for _, _, name, field in args.bindings]
+    started = time.monotonic()
+    try:
+        items = {}
+        for _, _, name, _ in args.bindings:
+            if name not in items:
+                items[name] = read_item(name)
+        resolved = _resolve(args.bindings, items)
+        if items and allowlist_state() == 'on':
+            for name in items:
+                meta = read_meta(name) or {}
+                allowed = meta.get('allow_cmds')
+                if isinstance(allowed, list) and program not in allowed:
+                    raise CliError('CMD_NOT_ALLOWED', f'{name} 只允许 {"、".join(allowed) or "（无）"} 使用')
+    except CliError as exc:
+        items = resolved = None
+        _safe_audit('run', refs=refs, program=program, exit_code=None, error=exc.code,
+                    duration_ms=int((time.monotonic() - started) * 1000), redactions=0)
+        raise
+
+    secrets = []
+    for name, data in items.items():
+        secrets.extend(item_values(name, data))
+    items = None
+    warnings = []
+    for label, value in secrets:
+        if len(value) < SHORT_VALUE:
+            warnings.append({'code': 'SHORT_VALUE', 'ref': label})
+
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(STRIP_ENV_PREFIXES) and k not in STRIP_ENV}
+    run_dir = None
+    proc = None
+    result = {'exit_code': None, 'error': None, 'timed_out': False, 'interrupted': None}
+    out = {'stdout': bytearray(), 'stderr': bytearray()}
+    truncated = False
+    redactors = {'stdout': Redactor(secrets), 'stderr': Redactor(secrets)}
+
+    def handler(signum, frame):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        raise _Interrupted(signum)
+
+    previous = {sig: signal.signal(sig, handler) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+    def sink(stream, data):
+        nonlocal truncated
+        if not data:
+            return
+        if args.json:
+            buf = out[stream]
+            room = args.max_output - len(buf)
+            if room < len(data):
+                truncated = True
+            if room > 0:
+                buf.extend(data[:room])
+        else:
+            target = sys.stdout.buffer if stream == 'stdout' else sys.stderr.buffer
+            try:
+                target.write(data)
+                target.flush()
+            except (BrokenPipeError, ValueError):
+                pass
+
+    try:
+        for kind, var, label, value in resolved:
+            if kind == 'env':
+                env[var] = value
+            else:
+                if run_dir is None:
+                    run_dir, warning = _make_run_dir()
+                    if warning:
+                        warnings.append(warning)
+                path = run_dir / var
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    os.write(fd, value.encode('utf-8'))
+                finally:
+                    os.close(fd)
+                env[var] = str(path)
+        resolved = None
+        try:
+            proc = subprocess.Popen(args.command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    start_new_session=True, close_fds=True)
+        except FileNotFoundError:
+            raise CliError('COMMAND_NOT_FOUND', f'找不到命令 {program}') from None
+        except PermissionError:
+            raise CliError('COMMAND_NOT_EXECUTABLE', f'命令 {program} 无法执行') from None
+        except OSError:
+            raise CliError('COMMAND_NOT_EXECUTABLE', f'命令 {program} 无法执行') from None
+        env = None
+        deadline = started + args.timeout
+        selector = selectors.DefaultSelector()
+        selector.register(proc.stdout, selectors.EVENT_READ, 'stdout')
+        selector.register(proc.stderr, selectors.EVENT_READ, 'stderr')
+        try:
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    result['timed_out'] = True
+                    break
+                for key, _ in selector.select(min(remaining, 1.0)):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    sink(key.data, redactors[key.data].feed(chunk))
+            if not result['timed_out']:
+                try:
+                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    result['timed_out'] = True
+            if result['timed_out']:
+                _kill_group(proc)
+                drain_until = time.monotonic() + 2
+                while selector.get_map() and time.monotonic() < drain_until:
+                    for key, _ in selector.select(0.2):
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            continue
+                        sink(key.data, redactors[key.data].feed(chunk))
+        finally:
+            selector.close()
+        if result['timed_out']:
+            result['exit_code'] = 124
+            result['error'] = 'TIMEOUT'
+        else:
+            code = proc.returncode
+            result['exit_code'] = code if code >= 0 else 128 - code
+    except _Interrupted as exc:
+        result['interrupted'] = exc.signum
+        result['exit_code'] = 128 + exc.signum
+        result['error'] = 'INTERRUPTED'
+    except CliError as exc:
+        result['error'] = exc.code
+        result['cli_error'] = exc
+    finally:
+        try:
+            if proc is not None and proc.returncode is None:
+                _kill_group(proc)
+            if proc is not None:
+                for pipe in (proc.stdout, proc.stderr):
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+        finally:
+            if run_dir is not None:
+                shutil.rmtree(run_dir, ignore_errors=True)
+            for stream in ('stdout', 'stderr'):
+                sink(stream, redactors[stream].flush())
+            secrets = None
+            for sig, old in previous.items():
+                signal.signal(sig, old)
+
+    redactions = redactors['stdout'].count + redactors['stderr'].count
+    duration = int((time.monotonic() - started) * 1000)
+    record = {'refs': refs, 'program': program, 'exit_code': result['exit_code'],
+              'duration_ms': duration, 'redactions': redactions}
+    if result['error']:
+        record['error'] = result['error']
+    if not _safe_audit('run', **record):
+        warnings.append({'code': 'AUDIT_FAILED'})
+
+    if 'cli_error' in result:
+        raise result['cli_error']
+    if args.json:
+        payload = {'ok': result['error'] is None, 'exit_code': result['exit_code'], 'refs': refs,
+                   'stdout': bytes(out['stdout']).decode('utf-8', 'replace'),
+                   'stderr': bytes(out['stderr']).decode('utf-8', 'replace'),
+                   'redactions': redactions, 'warnings': warnings, 'truncated': truncated,
+                   'duration_ms': duration}
+        if result['error']:
+            payload['error'] = result['error']
+            payload['message'] = ('命令超时，已终止整个进程组' if result['error'] == 'TIMEOUT'
+                                  else '命令被中断，已终止并清理临时文件')
+        emit(payload)
+    else:
+        summary = f'[vault] refs={",".join(refs) or "-"} exit={result["exit_code"]} redactions={redactions}'
+        if result['error']:
+            summary += f' error={result["error"]}'
+        if warnings:
+            summary += ' warnings=' + ','.join(w['code'] + (':' + w['ref'] if 'ref' in w else '') for w in warnings)
+        try:
+            sys.stderr.write(summary + '\n')
+            sys.stderr.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+    return result['exit_code']
+
+
+def _safe_audit(event, **fields):
+    try:
+        audit(event, **fields)
+        return True
+    except Exception:
+        return False
+
+
+# --- management commands -------------------------------------------------------
+
+def cmd_list(argv):
+    parser = JsonArgumentParser(prog='vault list')
+    parser.add_argument('--prefix', default='')
+    args = parser.parse_args(argv)
+    if not PREFIX.fullmatch(args.prefix):
+        raise CliError('BAD_ARGS', '--prefix 只能含小写字母、数字、_、-、/')
+    items = []
+    for name, meta in iter_meta():
+        if not name.startswith(args.prefix):
+            continue
+        if meta is None or meta.get('corrupt'):
+            items.append({'name': name, 'type': None, 'fields': None, 'warning': 'META_CORRUPT'})
+            continue
+        items.append({'name': name, 'type': meta.get('type'), 'fields': meta.get('fields'),
+                      'purpose': meta.get('purpose'), 'saved_at': meta.get('saved_at'),
+                      'source': meta.get('source'), 'allow_cmds': meta.get('allow_cmds')})
+    emit({'ok': True, 'items': items})
+    return 0
+
+
+def _reason_secrets(name):
+    try:
+        return item_values(name, read_item(name))
+    except CliError:
+        return []
+
+
+def cmd_delete(argv):
+    parser = JsonArgumentParser(prog='vault delete')
+    parser.add_argument('name')
+    parser.add_argument('--reason')
+    args = parser.parse_args(argv)
+    reason = check_reason(args.reason)
+    check_name(args.name)
+    reason = redact_text(reason, _reason_secrets(args.name))
+    result = delete_item(args.name)
+    audit('delete', name=args.name, fields=result['fields'], reason=reason)
+    emit(dict({'ok': True}, **result))
+    return 0
+
+
+def cmd_allow(argv):
+    parser = JsonArgumentParser(prog='vault allow')
+    parser.add_argument('name')
+    parser.add_argument('--cmd', action='append', default=[])
+    parser.add_argument('--clear', action='store_true')
+    parser.add_argument('--reason')
+    args = parser.parse_args(argv)
+    reason = check_reason(args.reason)
+    check_name(args.name)
+    if bool(args.cmd) == bool(args.clear):
+        raise CliError('BAD_ARGS', '请用 --cmd 程序名（可多次）设置清单，或用 --clear 清除，二选一')
+    cmds = None
+    if args.cmd:
+        cmds = []
+        for cmd in args.cmd:
+            if not CMD_NAME.fullmatch(cmd) or cmd in ('.', '..'):
+                raise CliError('BAD_ARGS', '--cmd 只写程序名（如 python3），不含路径')
+            if cmd not in cmds:
+                cmds.append(cmd)
+    reason = redact_text(reason, _reason_secrets(args.name))
+    update_meta(args.name, allow_cmds=cmds)
+    audit('allow', name=args.name, allow_cmds=cmds, reason=reason)
+    state = allowlist_state()
+    out = {'ok': True, 'name': args.name, 'allow_cmds': cmds, 'allowlist': state}
+    if state == 'off':
+        out['note'] = '总开关关闭，清单暂不生效'
+    emit(out)
+    return 0
+
+
+def cmd_allowlist(argv):
+    parser = JsonArgumentParser(prog='vault allowlist')
+    parser.add_argument('action', choices=('on', 'off', 'status'))
+    parser.add_argument('--reason')
+    args = parser.parse_args(argv)
+    if args.action == 'status':
+        names = [{'name': n, 'allow_cmds': m.get('allow_cmds')} for n, m in iter_meta()
+                 if isinstance(m, dict) and isinstance(m.get('allow_cmds'), list)]
+        emit({'ok': True, 'allowlist': allowlist_state(), 'names': names})
+        return 0
+    reason = check_reason(args.reason)
+    with _Lock('config'):
+        config = read_config()
+        previous = 'on' if config.get('allowlist') == 'on' else 'off'
+        config['allowlist'] = args.action
+        _write_json_atomic(config_path(), config)
+    audit('allowlist', state=args.action, previous=previous, reason=reason)
+    emit({'ok': True, 'allowlist': args.action, 'previous': previous})
+    return 0
+
+
+def cmd_audit(argv):
+    parser = JsonArgumentParser(prog='vault audit')
+    parser.add_argument('--name')
+    parser.add_argument('--since')
+    parser.add_argument('--limit', type=int, default=50)
+    args = parser.parse_args(argv)
+    if args.name is not None:
+        check_name(args.name)
+    if args.since is not None:
+        try:
+            datetime.date.fromisoformat(args.since)
+        except ValueError:
+            raise CliError('BAD_ARGS', '--since 须为日期，如 2026-12-12') from None
+    if not 1 <= args.limit <= 1000:
+        raise CliError('BAD_ARGS', '--limit 须在 1–1000 之间')
+    files = sorted(ROOT.glob('audit-*.jsonl')) + [audit_path()]
+    records = []
+    for path in files:
+        try:
+            raw = _read_private(path, 64 * 1024 * 1024)
+        except (OSError, VaultError):
+            continue
+        for line in raw.decode('utf-8', 'replace').splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if args.since and str(record.get('ts', ''))[:10] < args.since:
+                continue
+            if args.name:
+                refs = record.get('refs') or []
+                if record.get('name') != args.name and not any(
+                        isinstance(r, str) and (r == args.name or r.startswith(args.name + ':')) for r in refs):
+                    continue
+            records.append(record)
+    emit({'ok': True, 'records': records[-args.limit:]})
+    return 0
+
+
+def cmd_gc(argv):
+    JsonArgumentParser(prog='vault gc').parse_args(argv)
+    emit({'ok': True, 'removed': gc()})
+    return 0
+
+
+V2_HANDLERS = {'run': cmd_run, 'list': cmd_list, 'delete': cmd_delete, 'allow': cmd_allow,
+               'allowlist': cmd_allowlist, 'audit': cmd_audit, 'gc': cmd_gc}
+
+
+def v2_main(argv):
+    try:
+        return V2_HANDLERS[argv[0]](argv[1:])
+    except CliError as exc:
+        emit(exc.payload())
+        return exc.exit_code
+    except _Interrupted as exc:
+        return 128 + exc.signum
+    except Exception:
+        # Generic message only: exception text could contain sensitive details.
+        emit({'ok': False, 'error': 'INTERNAL', 'message': '操作失败（详细原因不显示，以免带出敏感内容）'})
+        return 8
+
+
+def legacy_main(argv):
+    parser = argparse.ArgumentParser(prog='vault', description='Local Kevin\'s Vault operator (legacy flow)')
     subs = parser.add_subparsers(dest='command', required=True)
     for command in ('open', 'close', 'status'):
         subs.add_parser(command)
@@ -299,7 +1417,7 @@ def main():
     p.add_argument('name')
     p.add_argument('action', choices=('add', 'modify'))
     p.add_argument('--approve-existing', action='store_true')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.command == 'claim':
             claim(args.receipt, args.name, args.action, args.approve_existing)
@@ -320,6 +1438,26 @@ def main():
         print('Vault operation failed. Check configuration, connectivity, state and local permissions.', file=sys.stderr)
         return 1
     return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if not argv or argv[0] != 'gc':
+        try:
+            gc()  # every invocation cleans run temp dirs left by a SIGKILLed CLI
+        except Exception:
+            pass
+    if argv and argv[0] in V2_COMMANDS:
+        return v2_main(argv)
+    if argv and argv[0] in LEGACY_COMMANDS:
+        return legacy_main(argv)
+    if argv and argv[0] in ('-h', '--help', 'help'):
+        emit({'ok': True, 'commands': list(V2_COMMANDS), 'legacy_commands': list(LEGACY_COMMANDS),
+              'message': '没有读取或写入原文值的命令；取用凭据只能用 vault run'})
+        return 0
+    emit({'ok': False, 'error': 'BAD_ARGS',
+          'message': '未知命令；可用命令：' + '、'.join(V2_COMMANDS) + '（没有 get/show/export/set 等读取或写入原文值的命令）'})
+    return 2
 
 
 if __name__ == '__main__':
