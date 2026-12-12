@@ -105,15 +105,18 @@ app.post("/api/submit", async (c) => {
     if (!limit || limit.hits > 20) return c.json({ error: "Rate limited" }, 429);
     // Unique authorization_id makes the insert itself the code consumption: concurrent
     // requests cannot both succeed. Expiry/session/revocation/attempt checks share that SQL statement.
-    const result = await c.env.DB.prepare(`
+    const inserted = await c.env.DB.prepare(`
       INSERT INTO submissions (receipt, ciphertext, wrapped_key, iv, expires_at, authorization_id)
       SELECT ?, ?, ?, ?, ?, a.id FROM authorizations a JOIN vault_state v ON v.id = 1
       WHERE a.digest = ? AND a.session_id = ? AND a.name = ? AND a.action = ?
         AND a.revoked = 0 AND a.consumed = 0 AND a.attempts < 5 AND a.expires_at > unixepoch()
         AND v.session_id = a.session_id AND v.public_jwk IS NOT NULL AND v.active_until > unixepoch()
       ON CONFLICT DO NOTHING
-    `).bind(receipt, ciphertext, wrappedKey, iv, now + TTL_SECONDS, digest, sessionId, name, action).run();
-    if (result.meta.changes !== 1) {
+      RETURNING receipt
+    `).bind(receipt, ciphertext, wrappedKey, iv, now + TTL_SECONDS, digest, sessionId, name, action).first<{ receipt: string }>();
+    // D1 meta.changes can include the trigger's consumed update; RETURNING reports
+    // only the row inserted by this statement, and no row for a rejected insert.
+    if (!inserted) {
       // Charge invalid attempts against the presented code, if it exists. No raw code is persisted.
       await c.env.DB.prepare(`UPDATE authorizations SET attempts = attempts + 1
         WHERE digest = ? AND session_id = ? AND revoked = 0 AND consumed = 0 AND attempts < 5

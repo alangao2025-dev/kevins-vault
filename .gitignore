@@ -10,3 +10,6 @@ cloudflare-env.d.ts
 *.tsbuildinfo
 __pycache__/
 *.py[cod]
+
+playwright-report
+test-results

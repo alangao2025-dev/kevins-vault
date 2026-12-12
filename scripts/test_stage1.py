@@ -66,6 +66,20 @@ class Stage1(unittest.TestCase):
         finally:
             vault.SECRETS = original
 
+    def test_returning_reports_insert_not_trigger_update(self):
+        sql = '''INSERT INTO submissions (receipt,ciphertext,wrapped_key,iv,expires_at,authorization_id)
+          SELECT ?, 'Today I watered the plants.', 'I took a walk.', 'The sky is clear.',
+            unixepoch()+900, a.id FROM authorizations a JOIN vault_state v ON v.id=1
+          WHERE a.digest='digest' AND a.session_id=v.session_id AND a.consumed=0
+            AND v.active_until>unixepoch() ON CONFLICT DO NOTHING RETURNING receipt'''
+        before = self.db.total_changes
+        self.assertEqual(self.db.execute(sql, ('one',)).fetchone(), ('one',))
+        # The insertion fires a second write (consumed=1); meta.changes is not
+        # a reliable way to distinguish success from rejection on D1.
+        self.assertGreater(self.db.total_changes - before, 1)
+        self.assertEqual(self.db.execute(sql, ('two',)).fetchone(), None)
+        self.assertEqual(self.db.execute('SELECT consumed FROM authorizations').fetchone(), (1,))
+
     def test_concurrent_only_one(self):
         self.db.commit()
         barrier = threading.Barrier(2)
