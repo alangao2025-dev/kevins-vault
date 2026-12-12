@@ -246,8 +246,9 @@ class RequestCLI(unittest.TestCase):
 
     # helpers
     def env(self, poller=False, **extra):
-        env = {k: v for k, v in os.environ.items() if not k.startswith('CLOUDFLARE_')}
-        env.update(VAULT_HOME=self.home, VAULT_D1_SQLITE=self.dbpath, VAULT_POLL_INTERVAL='0.1',
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CLOUDFLARE_')
+               and k not in ('VAULT_REQUESTER', 'VAULT_ROSTER', 'PI_SESSION_NAME')}
+        env.update(VAULT_HOME=self.home, VAULT_D1_SQLITE=self.dbpath, VAULT_ROSTER=os.path.join(self.tmp, 'no-roster.md'), VAULT_POLL_INTERVAL='0.1',
                    PI_SESSION_ID='test-session')
         if not poller:
             env['VAULT_NO_POLLER'] = '1'
@@ -619,14 +620,33 @@ class RequestCLI(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(rest.strip().splitlines()[-1])['status'], 'saved')
 
-    def test_c18_network_error_and_legacy_status(self):
+    def test_c18_network_error_and_status_requires_id(self):
         bad = os.path.join(self.tmp, 'missing-dir', 'd1.sqlite')
         res = self.cli('request', 'demo/note', '--purpose', '提醒开会', VAULT_D1_SQLITE=bad)
         self.assertEqual((res.returncode, res.json['error']), (7, 'NETWORK'))
         self.assertFalse((Path(self.home) / 'requests').exists() and any((Path(self.home) / 'requests').iterdir()))
-        legacy = subprocess.run([sys.executable, str(VAULT), 'status'], env=self.env(), capture_output=True, text=True, timeout=60)
-        self.assertEqual(legacy.returncode, 1)          # legacy status still routed to the legacy command
-        self.assertIn('Vault operation failed', legacy.stderr)
+        # Stage 3: the legacy no-argument status is gone; a request ID is required.
+        st = self.cli('status')
+        self.assertEqual((st.returncode, st.json['ok'], st.json['error']), (2, False, 'BAD_ARGS'))
+
+    def test_c21_requester_defaults(self):
+        roster = os.path.join(self.tmp, 'roster.md')
+        with open(roster, 'w', encoding='utf-8') as f:
+            f.write('| 名字 | 会话ID | 角色 |\n|---|---|---|\n| 张良 | test-session | 前台 |\n| 韩信 | other-session | 前台 |\n')
+        cases = [
+            ({'VAULT_REQUESTER': '萧何', 'VAULT_ROSTER': roster}, (), '萧何'),        # env wins
+            ({'VAULT_ROSTER': roster}, (), '张良'),                                    # roster by PI_SESSION_ID
+            ({'VAULT_ROSTER': roster, 'PI_SESSION_ID': 'abcdef0123456789', 'PI_SESSION_NAME': '整理书架'}, (), '整理书架'),
+            ({'VAULT_ROSTER': roster, 'PI_SESSION_ID': 'abcdef0123456789'}, (), 'abcdef01'),  # first 8 chars
+            ({'VAULT_ROSTER': os.path.join(self.tmp, 'no-roster.md')}, (), 'test-ses'),
+            ({'VAULT_REQUESTER': '萧何', 'VAULT_ROSTER': roster}, ('--requester', '测试机器人'), '测试机器人'),
+        ]
+        for i, (extra, args, want) in enumerate(cases):
+            name = f'demo/who{i}'
+            res = self.cli('request', name, '--purpose', '提醒开会', *args, **extra)
+            self.assertEqual(res.returncode, 0, res.stdout)
+            rid = res.json['link'].split('#', 1)[1].split('.', 1)[0]
+            self.assertEqual(self.row(rid)['requester'], want, extra)
 
     def test_c19_gc_drops_keys_after_claim_window(self):
         req = self.request('demo/note', '--purpose', '提醒开会')

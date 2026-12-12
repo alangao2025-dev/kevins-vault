@@ -259,6 +259,29 @@ class E2E(unittest.TestCase):
         self.assertEqual(codes[:20], [404] * 20)
         self.assertEqual(codes[-1], 429)
 
+    def test_e10_legacy_endpoints_gone(self):
+        # Stage 3: even with an "active" legacy vault and a stored legacy submission, the old
+        # endpoints answer 410 for every method and leave the old tables untouched.
+        receipt = 'R' * 43
+        self.sql("UPDATE vault_state SET public_jwk = '{}', session_id = 's', active_until = unixepoch() + 600 WHERE id = 1")
+        self.sql("INSERT INTO submissions (receipt, ciphertext, wrapped_key, iv, expires_at) VALUES (?, 'c', 'w', 'i', unixepoch() + 600)",
+                 (receipt,))
+        try:
+            for method, path in (('GET', '/api/key'), ('POST', '/api/key'), ('POST', '/api/submit'), ('GET', '/api/submit'),
+                                 ('GET', '/api/claim/' + receipt), ('POST', '/api/claim/' + receipt), ('GET', '/api/claim')):
+                status, headers, body = http(method, path, {'receipt': receipt} if method == 'POST' else None)
+                self.assertEqual(status, 410, (method, path))
+                self.assertEqual(json.loads(body)['error'], 'gone')
+                self.assertEqual(headers.get('Cache-Control'), 'no-store, max-age=0')
+            self.assertEqual(self.sql('SELECT count(*) FROM submissions WHERE receipt = ?', (receipt,))[0], (1,))
+            self.assertEqual(http('GET', '/api/other')[0], 404)
+            status, _, body = http('GET', '/')
+            self.assertEqual(status, 200)
+            self.assertIn(b'<div id="root">', body)
+        finally:
+            self.sql('DELETE FROM submissions WHERE receipt = ?', (receipt,))
+            self.sql('UPDATE vault_state SET public_jwk = NULL, session_id = NULL, active_until = 0 WHERE id = 1')
+
     def test_e99_no_values_leaked(self):
         blobs = list(E2E.outputs)
         for path in Path(STATE['home']).rglob('*'):

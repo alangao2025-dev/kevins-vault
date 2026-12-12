@@ -502,8 +502,9 @@ class V2Local(unittest.TestCase):
         self.assertNotIn(b'version', p.stdout + p.stderr)
         self.assertEqual(jcli(self.home, 'audit').json['records'][-1]['error'], 'CORRUPT')
 
-    def test_L35_legacy_stage1_tests(self):
-        p = subprocess.run([sys.executable, str(HERE / 'test_stage1.py')], cwd=HERE, capture_output=True, text=True,
+    def test_L35_stage3_retirement_tests(self):
+        # Stage 3 removed the legacy flow and its test_stage1.py; its replacement must pass.
+        p = subprocess.run([sys.executable, str(HERE / 'test_stage3_retire.py')], cwd=HERE, capture_output=True, text=True,
                            timeout=120)
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         self.assertIn('OK', p.stderr)

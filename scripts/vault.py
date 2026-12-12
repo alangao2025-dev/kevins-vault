@@ -3,8 +3,8 @@
 
 V2 stage 1 commands: run, list, delete, allow, allowlist, audit, gc; stage 2:
 request, status REQUEST_ID, wait, cancel, resume (+ hidden _poll claimer) — see
-docs/保险箱工具方案-V2.md. Legacy commands open/close/status (no argument)/issue/
-reissue/claim are kept unchanged until stage 3."""
+docs/保险箱工具方案-V2.md. Stage 3 removed the legacy open/close/status/issue/
+reissue/claim flow; entry is only via `request` one-time links."""
 
 import argparse
 import base64
@@ -36,12 +36,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 DEFAULT_ROOT = Path('/root/.local/share/kevins-vault')
 # VAULT_HOME overrides the data directory (tests use a temporary directory).
 ROOT = Path(os.environ.get('VAULT_HOME') or DEFAULT_ROOT).absolute()
-KEY = ROOT / 'private.pem'
-SECRETS = ROOT / 'secrets'
 API = 'https://api.cloudflare.com/client/v4'
-CLAIM = 'https://kevins-vault.accrepo.com/api/claim/'
-ID = re.compile(r'[a-z][a-z0-9_-]*(?:/[a-z][a-z0-9_-]*){0,3}', re.ASCII)
-RECEIPT = re.compile(r'[A-Za-z0-9_-]{43}', re.ASCII)
 
 
 class VaultError(Exception):
@@ -119,20 +114,6 @@ class D1:
         return result
 
 
-def count(db, now):
-    rows = db.query('SELECT count(*) AS n FROM submissions WHERE expires_at > ?', (now,))['results']
-    if len(rows) != 1 or not isinstance(rows[0].get('n'), int):
-        raise VaultError('Invalid D1 response')
-    return rows[0]['n']
-
-
-def state(db):
-    rows = db.query('SELECT active_until FROM vault_state WHERE id = 1')['results']
-    if len(rows) != 1 or not isinstance(rows[0].get('active_until'), int):
-        raise VaultError('Vault state missing; apply migration first')
-    return rows[0]['active_until']
-
-
 def changes(result):
     n = result.get('meta', {}).get('changes')
     if not isinstance(n, int):
@@ -180,127 +161,6 @@ def atomic_file(path, data, action):
             os.unlink(name)
 
 
-def open_vault(db):
-    now = int(time.time())
-    if state(db) > now or count(db, now):
-        raise VaultError('Vault active or unclaimed submissions remain')
-    private = rsa.generate_private_key(public_exponent=65537, key_size=3072)
-    numbers = private.public_key().public_numbers()
-    def integer64(n):
-        return url64(n.to_bytes((n.bit_length() + 7) // 8, 'big'))
-    jwk = json.dumps({'kty': 'RSA', 'n': integer64(numbers.n), 'e': integer64(numbers.e), 'alg': 'RSA-OAEP-256', 'ext': True, 'key_ops': ['encrypt']}, separators=(',', ':'))
-    pem = private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-    # Stage the key before publication; keep the old key untouched on rejected opens.
-    secure_dir(ROOT)
-    fd, staged = tempfile.mkstemp(prefix='.private-', dir=ROOT)
-    try:
-        with os.fdopen(fd, 'wb') as file:
-            os.fchmod(file.fileno(), 0o600)
-            file.write(pem)
-            file.flush()
-            os.fsync(file.fileno())
-        result = db.query('''UPDATE vault_state SET public_jwk = ?, session_id = ?, active_until = ?
-            WHERE id = 1 AND active_until <= unixepoch()
-            AND NOT EXISTS (SELECT 1 FROM submissions WHERE expires_at > unixepoch())''',
-                          (jwk, url64(os.urandom(32)), now + 1800))
-        if changes(result) != 1:
-            raise VaultError('Vault active or unclaimed submissions remain')
-        os.replace(staged, KEY)
-    finally:
-        if os.path.exists(staged):
-            os.unlink(staged)
-    print('Vault open for 30 minutes.')
-
-
-def validate_name(name):
-    if len(name) > 100 or not ID.fullmatch(name) or name != name.lower():
-        raise VaultError('Invalid normalized name')
-    return SECRETS / (name + '.secret')
-
-
-def check_target(name, action, approved=False):
-    path = validate_name(name)
-    secure_dir(path.parent)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        info = None
-    if action == 'add' and info is not None:
-        raise VaultError('Destination already exists')
-    if action == 'modify' and (not approved or info is None or not stat.S_ISREG(info.st_mode)
-                               or info.st_uid != os.getuid() or info.st_nlink != 1):
-        raise VaultError('Modification requires confirmed regular existing file')
-    return path
-
-
-def issue(db, name, action, reissue=False, approved=False):
-    check_target(name, action, approved)
-    if action not in ('add', 'modify'):
-        raise VaultError('Invalid action')
-    now = int(time.time())
-    rows = db.query('SELECT session_id, active_until FROM vault_state WHERE id = 1')['results']
-    if len(rows) != 1 or not rows[0].get('session_id') or rows[0]['active_until'] <= now:
-        raise VaultError('Vault inactive')
-    session = rows[0]['session_id']
-    if reissue:
-        db.query('UPDATE authorizations SET revoked = 1 WHERE session_id = ? AND name = ? AND action = ? AND consumed = 0', (session, name, action))
-    code = url64(os.urandom(32))
-    digest = hashlib.sha256(code.encode('ascii')).hexdigest()
-    result = db.query('''INSERT INTO authorizations (id, session_id, name, action, digest, expires_at)
-        SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS
-        (SELECT 1 FROM vault_state WHERE id = 1 AND session_id = ? AND active_until > unixepoch())
-        AND NOT EXISTS (SELECT 1 FROM authorizations WHERE session_id = ? AND name = ? AND action = ?
-          AND revoked = 0 AND consumed = 0 AND expires_at > unixepoch())''',
-        (url64(os.urandom(32)), session, name, action, digest, min(now + 300, rows[0]['active_until']),
-         session, session, name, action))
-    if changes(result) != 1:
-        raise VaultError('Authorization already pending or vault closed')
-    print('Authorization for ' + name + ' (' + action + '); expires within 5 minutes: ' + code)
-    print('Deliver the code only in the trusted user conversation; do not log it.')
-
-
-def claim(receipt, name, action, approved=False):
-    # Check local intent and existence before consuming the remote receipt.
-    path = check_target(name, action, approved)
-    if not RECEIPT.fullmatch(receipt):
-        raise VaultError('Invalid receipt')
-    try:
-        decoded = base64.urlsafe_b64decode(receipt + '=')
-    except ValueError:
-        raise VaultError('Invalid receipt') from None
-    if len(decoded) != 32 or url64(decoded) != receipt:
-        raise VaultError('Invalid receipt')
-    # This endpoint consumes the receipt once, even if subsequent local processing fails.
-    envelope = http_json(CLAIM + receipt)
-    if not isinstance(envelope, dict) or envelope.get('name') != name or envelope.get('action') != action:
-        raise VaultError('Authorization binding mismatch')
-    wrapped = decode64(envelope.get('wrappedKey'), 384)
-    iv = decode64(envelope.get('iv'), 12)
-    ciphertext = decode64(envelope.get('ciphertext'), (16, 8208))
-    private = serialization.load_pem_private_key(KEY.read_bytes(), password=None)
-    aes_key = private.decrypt(wrapped, padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
-    if len(aes_key) != 32:
-        raise VaultError('Invalid encrypted envelope')
-    plaintext = AESGCM(aes_key).decrypt(iv, ciphertext, None)
-    data = json.loads(plaintext.decode('utf-8'))
-    if not isinstance(data, dict) or set(data) != {'id', 'value', 'action', 'sessionId'} or not all(isinstance(v, str) for v in data.values()):
-        raise VaultError('Invalid decrypted credential')
-    if data['id'] != name or data['action'] != action or data['sessionId'] != envelope.get('sessionId'):
-        raise VaultError('Encrypted binding mismatch')
-    check_target(name, action, approved)
-    atomic_file(path, data['value'].encode('utf-8'), action)
-    print('Saved ' + name + ' (' + action + ').')
-
-
-def close_vault(db):
-    result = db.query('''UPDATE vault_state SET active_until = 0, public_jwk = NULL, session_id = NULL
-        WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM submissions WHERE expires_at > unixepoch())''')
-    if changes(result) != 1:
-        raise VaultError('Unclaimed submissions remain; claim them before closing')
-    KEY.unlink(missing_ok=True)
-    print('Vault closed. Saved secrets retained.')
-
-
 # ---------------------------------------------------------------------------
 # V2 stage 1 (docs/保险箱工具方案-V2.md §2, §3, §5, §10.1): local storage,
 # run-on-behalf and management commands. Nothing here ever prints, logs or
@@ -328,7 +188,6 @@ STRIP_ENV_PREFIXES = ('CLOUDFLARE_',)
 STRIP_ENV = frozenset({'KEVINS_VAULT_CONFIG'})
 V2_COMMANDS = ('run', 'list', 'delete', 'allow', 'allowlist', 'audit', 'gc',
                'request', 'status', 'wait', 'cancel', 'resume')
-LEGACY_COMMANDS = ('open', 'close', 'status', 'issue', 'reissue', 'claim')
 
 EXIT_CODES = {
     'BAD_ARGS': 2, 'BAD_NAME': 2, 'BAD_FIELD': 2, 'BAD_VALUE': 2, 'REASON_REQUIRED': 2,
@@ -380,6 +239,50 @@ def session_id():
         if value:
             return value[:64]
     return 'unknown'
+
+
+DEFAULT_ROSTER = '/root/BOT-Test/memory/team/roster.md'
+
+
+def roster_name(sid, path=None):
+    """Robot name for a session ID from the team roster (Markdown table, name in the
+    first column; with a 会话ID header only that column is compared). None if absent."""
+    path = path or os.environ.get('VAULT_ROSTER') or DEFAULT_ROSTER
+    col = None
+    try:
+        with open(path, encoding='utf-8') as file:
+            for line in file:
+                if not line.startswith('|'):
+                    continue
+                cells = [c.strip() for c in line.strip().strip('|').split('|')]
+                if col is None and any('会话ID' in c for c in cells):
+                    col = next(i for i, c in enumerate(cells) if '会话ID' in c)
+                    continue
+                if not cells[0] or set(cells[0]) <= set('-: '):
+                    continue
+                if (len(cells) > col and cells[col] == sid) if col is not None else sid in cells[1:]:
+                    return cells[0].strip('`*')[:100] or None
+    except (OSError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def default_requester():
+    """Who is asking (display only): VAULT_REQUESTER, else the robot name from the roster
+    by PI_SESSION_ID, else the session name, else the first 8 chars of the session ID."""
+    value = (os.environ.get('VAULT_REQUESTER') or '').strip()
+    if value:
+        return value
+    sid = (os.environ.get('PI_SESSION_ID') or '').strip()
+    if sid:
+        name = roster_name(sid)
+        if name:
+            return name
+    value = (os.environ.get('PI_SESSION_NAME') or '').strip()
+    if value:
+        return value
+    sid = sid or (os.environ.get('VAULT_SESSION') or os.environ.get('SESSION_ID') or '').strip()
+    return sid[:8] if sid else 'unknown'
 
 
 # --- names, fields, references ---------------------------------------------
@@ -1760,7 +1663,7 @@ def cmd_request(argv):
     purpose = (args.purpose or '').strip()
     if not purpose or len(purpose) > 200:
         raise CliError('BAD_ARGS', '--purpose 必填，写明用途，不超过 200 字')
-    requester = (args.requester if args.requester is not None else session_id()).strip() or 'unknown'
+    requester = (args.requester if args.requester is not None else default_requester()).strip() or 'unknown'
     if len(requester) > 100:
         raise CliError('BAD_ARGS', '--requester 不能超过 100 字')
     if not 5 <= args.ttl <= 30:
@@ -2026,44 +1929,6 @@ def v2_main(argv):
         return 8
 
 
-def legacy_main(argv):
-    parser = argparse.ArgumentParser(prog='vault', description='Local Kevin\'s Vault operator (legacy flow)')
-    subs = parser.add_subparsers(dest='command', required=True)
-    for command in ('open', 'close', 'status'):
-        subs.add_parser(command)
-    for command in ('issue', 'reissue'):
-        p = subs.add_parser(command)
-        p.add_argument('name')
-        p.add_argument('action', choices=('add', 'modify'))
-        p.add_argument('--approve-existing', action='store_true', help='Explicit user approval to modify this existing item')
-    p = subs.add_parser('claim')
-    p.add_argument('receipt')
-    p.add_argument('name')
-    p.add_argument('action', choices=('add', 'modify'))
-    p.add_argument('--approve-existing', action='store_true')
-    args = parser.parse_args(argv)
-    try:
-        if args.command == 'claim':
-            claim(args.receipt, args.name, args.action, args.approve_existing)
-        else:
-            db = D1()
-            if args.command in ('issue', 'reissue'):
-                issue(db, args.name, args.action, args.command == 'reissue', args.approve_existing)
-            elif args.command == 'open':
-                open_vault(db)
-            elif args.command == 'close':
-                close_vault(db)
-            else:
-                now = int(time.time())
-                until = state(db)
-                print(f'Vault: {"active" if until > now else "disabled"}; unclaimed nonexpired: {count(db, now)}; private key: {"present" if KEY.exists() else "absent"}')
-    except Exception:
-        # Do not include exception text: remote responses and decrypt errors can contain secrets.
-        print('Vault operation failed. Check configuration, connectivity, state and local permissions.', file=sys.stderr)
-        return 1
-    return 0
-
-
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if not argv or argv[0] != 'gc':
@@ -2072,13 +1937,10 @@ def main(argv=None):
             gc_requests()
         except Exception:
             pass
-    # `status` with no argument is the legacy vault status; `status REQUEST_ID` is V2.
-    if argv and (argv[0] in V2_COMMANDS or argv[0] == '_poll') and not (argv[0] == 'status' and len(argv) == 1):
+    if argv and (argv[0] in V2_COMMANDS or argv[0] == '_poll'):
         return v2_main(argv)
-    if argv and argv[0] in LEGACY_COMMANDS:
-        return legacy_main(argv)
     if argv and argv[0] in ('-h', '--help', 'help'):
-        emit({'ok': True, 'commands': list(V2_COMMANDS), 'legacy_commands': list(LEGACY_COMMANDS),
+        emit({'ok': True, 'commands': list(V2_COMMANDS),
               'message': '没有读取或写入原文值的命令；取用凭据只能用 vault run'})
         return 0
     emit({'ok': False, 'error': 'BAD_ARGS',
